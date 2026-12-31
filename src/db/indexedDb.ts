@@ -234,7 +234,14 @@ export function buildBackupPayload(state: AppStateData): BackupPayload {
     app: 'LexiRead-zh-TW',
     schemaVersion: 1,
     exportedAt: new Date().toISOString(),
-    data: state,
+    data: {
+      ...state,
+      settings: {
+        ...state.settings,
+        // Never export plaintext LLM API keys into portable JSON backups
+        apiKey: '',
+      },
+    },
   };
 }
 

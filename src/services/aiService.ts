@@ -240,12 +240,16 @@ async function callLLMJson(
 
   if (settings.mode === 'gemini') {
     const model = settings.model.trim() || 'gemini-2.5-flash';
-    const base = settings.endpoint.trim() || `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
-    const url = base.includes('key=') ? base : `${base}${base.includes('?') ? '&' : '?'}key=${encodeURIComponent(settings.apiKey.trim())}`;
+    const url =
+      settings.endpoint.trim() ||
+      `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
 
     const response = await fetch(url, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        'x-goog-api-key': settings.apiKey.trim(),
+      },
       body: JSON.stringify({
         systemInstruction: { parts: [{ text: prompt.system }] },
         contents: [{ role: 'user', parts: [{ text: prompt.user }] }],

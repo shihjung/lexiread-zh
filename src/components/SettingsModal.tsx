@@ -298,6 +298,10 @@ export function SettingsModal({
             </span>
           </div>
 
+          <p style={{ margin: 0, fontSize: 12.5, color: 'var(--ink-muted)' }}>
+            API keys stay only in this browser and are automatically excluded from exported JSON backups.
+          </p>
+
           <div className="row-wrap" style={{ gap: 10 }}>
             <button
               type="button"

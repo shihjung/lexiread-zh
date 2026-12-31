@@ -578,7 +578,13 @@ export default function App() {
   const handleImportBackup = useCallback(
     (jsonText: string) => {
       const restored = parseBackupPayload(jsonText);
-      setState(restored);
+      setState((prev) => ({
+        ...restored,
+        settings: {
+          ...restored.settings,
+          apiKey: restored.settings.apiKey.trim() || prev.settings.apiKey,
+        },
+      }));
       setShowSettings(false);
       notify(`Backup restored (${restored.entries.length} entries, ${restored.grammar.length} grammar, ${restored.stories.length} stories)`);
     },
