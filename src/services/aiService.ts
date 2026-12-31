@@ -11,6 +11,10 @@ import type {
   StoryLength,
   WordToken,
 } from '../types';
+import {
+  sampleProgressionWeightedGrammar,
+  sampleProgressionWeightedVocab,
+} from '../utils/progressionWeighting';
 import { generateDemoAdaptation, generateDemoStory } from './demoContent';
 import { enrichGrammarInDemoMode, enrichWordsInDemoMode } from './demoDictionary';
 
@@ -61,8 +65,8 @@ export function buildTaiwaneseSystemPrompt(): string {
     '2. TAIWANESE MANDARIN STANDARD: Use authentic Taiwanese Mandarin vocabulary, idioms, and natural phrasing — NOT Mainland Chinese equivalents. Examples: use 捷運 (not 地鐵), 便當 (not 盒飯), 螢幕 (not 屏幕), 軟體 (not 軟件), 部落格 (not 博客), 網路 (not 網絡), 公車 (not 公交車), 超商 (not 便利店), 計程車 (not 出租車), 影片 (not 視頻), 什麼時候 (not 啥時候), 垃圾 (ㄌㄜˋ ㄙㄜˋ), 和 (ㄏㄢˋ).',
     '3. WHOLE-WORD TOKENIZATION: Return structured JSON where every paragraph is an array of WHOLE-WORD tokens (e.g., {"text":"捷運",...}, {"text":"什麼時候",...}, {"text":"珍珠奶茶",...}). NEVER split multi-character words into isolated single characters. Punctuation marks should be separate tokens with "isPunctuation": true.',
     '4. ZHUYIN PRIMARY: Every non-punctuation Chinese word token MUST include accurate Taiwanese MOE Zhuyin / Bopomofo (注音符號, space-separated per syllable, e.g., "ㄐㄧㄝˊ ㄩㄣˋ") as the primary phonetic field, alongside Hanyu Pinyin ("jiéyùn"), concise English meaning, and part of speech (pos).',
-    '5. GRADED VOCABULARY & PRIORITY FOCUS: Draw freely from the entire deduplicated active known vocabulary pool while heavily featuring any specified Priority Vocabulary set and Review/Hard queue words.',
-    '6. NATURAL NATIVE GRAMMAR FIRST (NON-RESTRICTIVE): Always write natural, idiomatic, native-sounding Taiwanese Mandarin using whatever grammar makes the most sense for the context. NEVER write awkward, stilted, or unnatural sentences just to avoid grammar structures the learner has not selected or learned yet. Treat active/priority grammar lists purely as POSITIVE PRACTICE TARGETS to weave in naturally — NOT as a restriction or allowlist.',
+    '5. PROGRESSION-WEIGHTED VOCABULARY & PRIORITY FOCUS: Draw naturally from the learner\'s active pool, but STRONGLY WEIGHT word choice, idioms, and phrasing toward the learner\'s MOST ADVANCED / NEWEST active books, levels, and chapters (because recently learned higher-level vocabulary is less memorized than early beginner vocabulary). Treat earlier foundational words primarily as natural grammatical glue while actively showcasing advanced/newly-learned vocabulary, Priority Focus words, and Review/Hard queue words.',
+    '6. NATURAL NATIVE GRAMMAR FIRST & ADVANCED WEIGHTING (NON-RESTRICTIVE): Always write natural, idiomatic, native-sounding Taiwanese Mandarin using whatever grammar makes the most sense for the context. NEVER write awkward, stilted, or unnatural sentences just to avoid grammar structures the learner has not selected or learned yet. Treat active/priority grammar lists purely as POSITIVE PRACTICE TARGETS — strongly favoring the learner\'s MOST ADVANCED / NEWEST active grammar patterns over basic beginner patterns.',
     '7. OUTPUT FORMAT: Respond with valid JSON ONLY (no markdown code fences or extra prose).',
   ].join('\n');
 }
@@ -87,15 +91,28 @@ export function formatStoryLengthLabel(length: StoryLength): string {
 }
 
 export function buildStoryPrompt(req: StoryGenerationRequest): { system: string; user: string } {
-  const knownSample = req.knownWords.map((w) => w.hanzi).slice(0, 300);
-  const priorityVocab = (req.priorityVocabWords ?? []).map((w) => w.hanzi).slice(0, 80);
+  const weightedKnown = sampleProgressionWeightedVocab(req.knownWords, 320);
+  const advancedKnown = weightedKnown.advancedWords.map((w) => w.hanzi);
+  const supportingKnown = weightedKnown.supportingWords.map((w) => w.hanzi);
+
+  const weightedPriorityVocab = sampleProgressionWeightedVocab(req.priorityVocabWords ?? [], 100);
+  const priorityVocab = weightedPriorityVocab.combined.map((w) => w.hanzi);
+
   const hardWords = req.reviewWords.filter((w) => w.status === 'hard').map((w) => w.hanzi);
   const reviewWords = req.reviewWords.filter((w) => w.status === 'review').map((w) => w.hanzi);
-  const enabledGrammar = req.activeGrammar
-    .filter((g) => g.enabled)
-    .slice(0, 45)
-    .map((g) => `${g.pattern} (${g.title})`);
-  const priorityGrammar = (req.priorityGrammarTargets ?? []).slice(0, 20).map(
+
+  const allEnabledGrammar = req.activeGrammar.filter((g) => g.enabled);
+  const weightedGrammar = sampleProgressionWeightedGrammar(allEnabledGrammar, 48);
+  const advancedGrammar = weightedGrammar.advancedGrammar.map((g) => `${g.pattern} (${g.title})`);
+  const supportingGrammar = weightedGrammar.supportingGrammar.map(
+    (g) => `${g.pattern} (${g.title})`
+  );
+
+  const weightedPriorityGrammar = sampleProgressionWeightedGrammar(
+    req.priorityGrammarTargets ?? [],
+    24
+  );
+  const priorityGrammar = weightedPriorityGrammar.combined.map(
     (g) => `${g.pattern} (${g.title})`
   );
 
@@ -114,26 +131,58 @@ export function buildStoryPrompt(req: StoryGenerationRequest): { system: string;
             : '6–9 paragraphs';
   const targetCharRange = `Roughly ${minChars}–${maxChars} Traditional Chinese characters (~${targetChars} chars ROM, ${paraRange}); exact count is not required — prioritize natural pacing and flow`;
 
+  const vocabPoolLines: string[] = [];
+  if (advancedKnown.length > 0 && supportingKnown.length > 0) {
+    vocabPoolLines.push(
+      `- PRIMARY / MOST ADVANCED ACTIVE VOCABULARY — HEAVILY WEIGHT THESE (${advancedKnown.length} sampled from ${weightedKnown.advancedTierLabel || 'highest active level'}): Populate the passage heavily with words from this newest/most advanced tier since these are less memorized than earlier books: [${advancedKnown.join('、')}]`
+    );
+    vocabPoolLines.push(
+      `- SUPPORTING EARLIER VOCABULARY — USE AS NATURAL GLUE (${supportingKnown.length} weighted sample from ${weightedKnown.supportingTierLabel || 'earlier active levels'}): [${supportingKnown.join('、')}]`
+    );
+  } else {
+    const allSample = [...advancedKnown, ...supportingKnown];
+    vocabPoolLines.push(
+      `- Active Deduplicated Known Vocabulary Pool (${allSample.length} words, weighted toward newest chapters): ${allSample.join('、') || '(basic beginner vocabulary)'}`
+    );
+  }
+
+  const grammarPoolLines: string[] = [];
+  if (advancedGrammar.length > 0 && supportingGrammar.length > 0) {
+    grammarPoolLines.push(
+      `  • PRIMARY / MOST ADVANCED GRAMMAR TARGETS — FAVOR HEAVILY (${advancedGrammar.length} from ${weightedGrammar.advancedTierLabel || 'highest active level'}): ${advancedGrammar.join('；')}`
+    );
+    grammarPoolLines.push(
+      `  • Supporting Earlier Grammar (${supportingGrammar.length} from ${weightedGrammar.supportingTierLabel || 'earlier active levels'}): ${supportingGrammar.join('；')}`
+    );
+  } else if (advancedGrammar.length + supportingGrammar.length > 0) {
+    const merged = [...advancedGrammar, ...supportingGrammar];
+    grammarPoolLines.push(
+      `  • Learner's Familiar Grammar Pool (${allEnabledGrammar.length} enabled, showing ${merged.length} weighted toward newest chapters): ${merged.join('；')}`
+    );
+  } else {
+    grammarPoolLines.push(
+      '  • Familiar Grammar Pool: Use natural everyday Taiwanese sentence structures.'
+    );
+  }
+
   const user = [
     `Create an engaging i+1 graded Taiwanese Mandarin reading piece that sounds completely natural to a native Taiwanese speaker.`,
     `- Content Type: ${CONTENT_TYPE_LABELS[req.contentType]}`,
     `- Target Length: ${targetCharRange}`,
     `- Unknown Word Budget: Keep new words NOT in the known pool around ${req.unknownBudget}% of word tokens (natural, comprehensible i+1 input).`,
     req.topic?.trim() ? `- Topic / Tone: ${req.topic.trim()}` : '- Topic / Tone: Authentic everyday life in Taiwan',
-    `- Full Active Deduplicated Known Vocabulary Pool (${knownSample.length} words): ${knownSample.join('、') || '(basic beginner vocabulary)'}`,
+    ...vocabPoolLines,
     priorityVocab.length > 0
-      ? `- VOCABULARY PRIORITY FOCUS ("${req.priorityVocabLabel}"): Draw naturally from the full active pool above, but HEAVILY FEATURE and reinforce words from this newly-learned priority set so the learner practices them faster: [${priorityVocab.join('、')}].`
-      : '- Vocabulary Priority Focus: Balanced across entire active vocabulary pool.',
+      ? `- VOCABULARY PRIORITY FOCUS ("${req.priorityVocabLabel}", ${priorityVocab.length} words weighted toward newest chapters): HEAVILY FEATURE and reinforce words from this priority set: [${priorityVocab.join('、')}].`
+      : '- Vocabulary Priority Focus: Auto-weighted toward the highest/newest active books and levels above.',
     req.prioritizeReview
       ? `- PRIORITIZE REVIEW & HARD WORDS (ENABLED): Intentionally weave in these Hard words (highest priority): [${hardWords.join('、') || 'none'}] and Review words: [${reviewWords.join('、') || 'none'}].`
       : '- Prioritize Review/Hard words: Disabled.',
-    '- GRAMMAR GUIDELINE (NATURAL FIRST, NOT A RESTRICTION): Always use whatever Mandarin grammar sounds most natural and native for the story. Do NOT avoid useful or more complex grammar just because it is not listed below. Use the grammar lists below strictly as positive practice opportunities to weave in naturally:',
+    '- GRAMMAR GUIDELINE (NATURAL FIRST, ADVANCED-WEIGHTED, NOT A RESTRICTION): Always use whatever Mandarin grammar sounds most natural and native for the story. Do NOT avoid useful or more complex grammar just because it is not listed below. Favor the learner\'s most advanced/newest active grammar targets below as positive practice opportunities:',
     priorityGrammar.length > 0
-      ? `  • GRAMMAR PRIORITY PRACTICE ("${req.priorityGrammarLabel}"): Where natural, make a point to practice these newly-learned grammar patterns: [${priorityGrammar.join('；')}].`
-      : '  • Grammar Priority Practice: None pinned — choose natural patterns freely.',
-    enabledGrammar.length > 0
-      ? `  • Learner's Familiar Grammar Pool (${req.activeGrammar.filter((g) => g.enabled).length} enabled, showing up to 45): ${enabledGrammar.join('；')}`
-      : '  • Familiar Grammar Pool: Use natural everyday Taiwanese sentence structures.',
+      ? `  • GRAMMAR PRIORITY PRACTICE ("${req.priorityGrammarLabel}"): Where natural, make a point to practice these priority grammar patterns: [${priorityGrammar.join('；')}].`
+      : '  • Grammar Priority Practice: Auto-weighted toward the most advanced active grammar patterns below.',
+    ...grammarPoolLines,
     '',
     'Return strict JSON with this exact schema:',
     '{',
@@ -159,36 +208,79 @@ export function buildStoryPrompt(req: StoryGenerationRequest): { system: string;
 }
 
 export function buildAdaptationPrompt(req: TextAdaptationRequest): { system: string; user: string } {
-  const knownSample = req.knownWords.map((w) => w.hanzi).slice(0, 300);
-  const priorityVocab = (req.priorityVocabWords ?? []).map((w) => w.hanzi).slice(0, 80);
+  const weightedKnown = sampleProgressionWeightedVocab(req.knownWords, 320);
+  const advancedKnown = weightedKnown.advancedWords.map((w) => w.hanzi);
+  const supportingKnown = weightedKnown.supportingWords.map((w) => w.hanzi);
+
+  const weightedPriorityVocab = sampleProgressionWeightedVocab(req.priorityVocabWords ?? [], 100);
+  const priorityVocab = weightedPriorityVocab.combined.map((w) => w.hanzi);
+
   const hardWords = req.reviewWords.filter((w) => w.status === 'hard').map((w) => w.hanzi);
   const reviewWords = req.reviewWords.filter((w) => w.status === 'review').map((w) => w.hanzi);
-  const enabledGrammar = req.activeGrammar
-    .filter((g) => g.enabled)
-    .slice(0, 45)
-    .map((g) => `${g.pattern} (${g.title})`);
-  const priorityGrammar = (req.priorityGrammarTargets ?? []).slice(0, 20).map(
+
+  const allEnabledGrammar = req.activeGrammar.filter((g) => g.enabled);
+  const weightedGrammar = sampleProgressionWeightedGrammar(allEnabledGrammar, 48);
+  const advancedGrammar = weightedGrammar.advancedGrammar.map((g) => `${g.pattern} (${g.title})`);
+  const supportingGrammar = weightedGrammar.supportingGrammar.map(
     (g) => `${g.pattern} (${g.title})`
   );
+
+  const weightedPriorityGrammar = sampleProgressionWeightedGrammar(
+    req.priorityGrammarTargets ?? [],
+    24
+  );
+  const priorityGrammar = weightedPriorityGrammar.combined.map(
+    (g) => `${g.pattern} (${g.title})`
+  );
+
+  const vocabPoolLines: string[] = [];
+  if (advancedKnown.length > 0 && supportingKnown.length > 0) {
+    vocabPoolLines.push(
+      `- PRIMARY / MOST ADVANCED ACTIVE VOCABULARY — PREFER THESE (${advancedKnown.length} sampled from ${weightedKnown.advancedTierLabel || 'highest active level'}): When multiple known phrasings fit the source meaning, strongly prefer words from this newest/most advanced tier over simpler beginner synonyms: [${advancedKnown.join('、')}]`
+    );
+    vocabPoolLines.push(
+      `- SUPPORTING EARLIER VOCABULARY (${supportingKnown.length} weighted sample from ${weightedKnown.supportingTierLabel || 'earlier active levels'}): [${supportingKnown.join('、')}]`
+    );
+  } else {
+    const allSample = [...advancedKnown, ...supportingKnown];
+    vocabPoolLines.push(
+      `- Active Deduplicated Known Vocabulary Pool (${allSample.length} words, weighted toward newest chapters): ${allSample.join('、') || '(basic beginner vocabulary)'}`
+    );
+  }
+
+  const grammarPoolLines: string[] = [];
+  if (advancedGrammar.length > 0 && supportingGrammar.length > 0) {
+    grammarPoolLines.push(
+      `  • PRIMARY / MOST ADVANCED GRAMMAR TARGETS — FAVOR WHERE NATURAL (${advancedGrammar.length} from ${weightedGrammar.advancedTierLabel || 'highest active level'}): ${advancedGrammar.join('；')}`
+    );
+    grammarPoolLines.push(
+      `  • Supporting Earlier Grammar (${supportingGrammar.length} from ${weightedGrammar.supportingTierLabel || 'earlier active levels'}): ${supportingGrammar.join('；')}`
+    );
+  } else if (advancedGrammar.length + supportingGrammar.length > 0) {
+    const merged = [...advancedGrammar, ...supportingGrammar];
+    grammarPoolLines.push(
+      `  • Familiar Grammar Pool (reference, ${merged.length} weighted toward newest chapters): ${merged.join('；')}`
+    );
+  } else {
+    grammarPoolLines.push('  • Familiar Grammar Pool: Natural clear sentences.');
+  }
 
   const user = [
     'Translate and/or adapt the source text below into natural, native-sounding graded Traditional Chinese (Taiwanese Mandarin / 臺灣華語).',
     `- Mode: ${req.mode === 'summary' ? 'Key Points Summary (concise 1–2 paragraphs capturing main ideas)' : 'Full Adapted Translation (preserve key details in clear graded Taiwanese Mandarin)'}`,
     `- Known-Word Emphasis Target: Aim for ~${req.knownWordEmphasis}% comprehension using the user's active known vocabulary pool while staying natural and accurate.`,
-    `- Full Active Deduplicated Known Vocabulary Pool (${knownSample.length} words): ${knownSample.join('、') || '(basic beginner vocabulary)'}`,
+    ...vocabPoolLines,
     priorityVocab.length > 0
-      ? `- VOCABULARY PRIORITY FOCUS ("${req.priorityVocabLabel}"): Prefer words from this newly-learned priority set whenever they fit naturally: [${priorityVocab.join('、')}].`
-      : '- Vocabulary Priority Focus: Balanced across active pool.',
+      ? `- VOCABULARY PRIORITY FOCUS ("${req.priorityVocabLabel}"): Prefer words from this priority set whenever they fit naturally: [${priorityVocab.join('、')}].`
+      : '- Vocabulary Priority Focus: Auto-weighted toward the highest/newest active books and levels above.',
     req.prioritizeReview
       ? `- PRIORITIZE REVIEW & HARD WORDS (ENABLED): Where natural, prefer these Hard words: [${hardWords.join('、') || 'none'}] and Review words: [${reviewWords.join('、') || 'none'}].`
       : '- Prioritize Review/Hard words: Disabled.',
-    '- GRAMMAR GUIDELINE (NATURAL FIRST, NOT A RESTRICTION): Always use natural, idiomatic Taiwanese Mandarin grammar that faithfully conveys the source meaning. Never make sentences sound awkward or non-native just to avoid grammar the learner has not selected yet. Treat the grammar lists below strictly as positive practice opportunities where they fit naturally:',
+    '- GRAMMAR GUIDELINE (NATURAL FIRST, ADVANCED-WEIGHTED, NOT A RESTRICTION): Always use natural, idiomatic Taiwanese Mandarin grammar that faithfully conveys the source meaning. Never make sentences sound awkward or non-native just to avoid grammar the learner has not selected yet. Favor the learner\'s most advanced/newest active grammar patterns below where they fit naturally:',
     priorityGrammar.length > 0
       ? `  • GRAMMAR PRIORITY PRACTICE ("${req.priorityGrammarLabel}"): Prefer using these grammar patterns where they fit naturally: [${priorityGrammar.join('；')}].`
-      : '  • Grammar Priority Practice: None pinned — choose natural phrasing freely.',
-    enabledGrammar.length > 0
-      ? `  • Familiar Grammar Pool (reference, up to 45): ${enabledGrammar.join('；')}`
-      : '  • Familiar Grammar Pool: Natural clear sentences.',
+      : '  • Grammar Priority Practice: Auto-weighted toward the most advanced active grammar patterns below.',
+    ...grammarPoolLines,
     '- If the input is Simplified Chinese or Mainland Mandarin, convert to Traditional Chinese and localize vocabulary to Taiwanese Mandarin (e.g., 地鐵→捷運, 盒飯→便當, 屏幕→螢幕, 軟件→軟體, 博客→部落格).',
     '',
     'SOURCE TEXT:',

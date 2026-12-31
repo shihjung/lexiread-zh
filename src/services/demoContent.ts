@@ -9,6 +9,7 @@ import type {
   StoryLength,
   WordToken,
 } from '../types';
+import { sampleProgressionWeightedVocab } from '../utils/progressionWeighting';
 
 const PUNCT_SET = new Set(['，', '。', '！', '？', '、', '；', '：', '「', '」', '（', '）', '⋯⋯', '—', '《', '》']);
 
@@ -678,8 +679,8 @@ export function generateDemoStory(params: {
     }
   }
 
-  // Track & reinforce Priority Vocabulary words from the user's selected newly-learned list
-  const priorityWords = params.priorityVocabWords ?? [];
+  // Track & reinforce Priority Vocabulary words, weighted toward the newest/most advanced selected books/lessons
+  const priorityWords = sampleProgressionWeightedVocab(params.priorityVocabWords ?? [], 24).combined;
   const includedPriority = new Set<string>();
   const missingPriority: DeduplicatedWord[] = [];
   for (const w of priorityWords) {
