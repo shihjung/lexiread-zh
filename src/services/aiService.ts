@@ -67,6 +67,25 @@ export function buildTaiwaneseSystemPrompt(): string {
   ].join('\n');
 }
 
+export function resolveStoryTargetChars(length: StoryLength): number {
+  if (length === 'short') return 150;
+  if (length === 'medium') return 300;
+  return Math.max(100, Math.min(1000, Math.round(length)));
+}
+
+export function getStoryLengthTier(chars: number): string {
+  if (chars <= 150) return 'Micro';
+  if (chars <= 250) return 'Short';
+  if (chars <= 450) return 'Medium';
+  if (chars <= 700) return 'Long';
+  return 'Extended';
+}
+
+export function formatStoryLengthLabel(length: StoryLength): string {
+  const chars = resolveStoryTargetChars(length);
+  return `~${chars} chars · ${getStoryLengthTier(chars)}`;
+}
+
 export function buildStoryPrompt(req: StoryGenerationRequest): { system: string; user: string } {
   const knownSample = req.knownWords.map((w) => w.hanzi).slice(0, 300);
   const priorityVocab = (req.priorityVocabWords ?? []).map((w) => w.hanzi).slice(0, 80);
@@ -80,10 +99,20 @@ export function buildStoryPrompt(req: StoryGenerationRequest): { system: string;
     (g) => `${g.pattern} (${g.title})`
   );
 
-  const targetCharRange =
-    req.length === 'short'
-      ? '120–200 Traditional Chinese characters (2–3 paragraphs)'
-      : '240–380 Traditional Chinese characters (3–5 paragraphs)';
+  const targetChars = resolveStoryTargetChars(req.length);
+  const minChars = Math.round((targetChars * 0.85) / 10) * 10;
+  const maxChars = Math.round((targetChars * 1.15) / 10) * 10;
+  const paraRange =
+    targetChars <= 150
+      ? '1–2 paragraphs'
+      : targetChars <= 250
+        ? '2–3 paragraphs'
+        : targetChars <= 450
+          ? '3–4 paragraphs'
+          : targetChars <= 700
+            ? '4–6 paragraphs'
+            : '6–9 paragraphs';
+  const targetCharRange = `Roughly ${minChars}–${maxChars} Traditional Chinese characters (~${targetChars} chars ROM, ${paraRange}); exact count is not required — prioritize natural pacing and flow`;
 
   const user = [
     `Create an engaging i+1 graded Taiwanese Mandarin reading piece that sounds completely natural to a native Taiwanese speaker.`,

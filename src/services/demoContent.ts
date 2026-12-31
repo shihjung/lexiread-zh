@@ -654,7 +654,10 @@ export function generateDemoStory(params: {
     })),
   ];
 
-  if (params.length === 'medium') {
+  const targetChars =
+    params.length === 'short' ? 150 : params.length === 'medium' ? 300 : params.length;
+
+  if (targetChars >= 250) {
     paragraphs.push(
       ...template.extraMediumParagraphs.map((p) => ({
         speaker: p.speaker,

@@ -4,7 +4,8 @@ export type PhoneticScript = 'zhuyin' | 'pinyin' | 'both';
 
 export type ContentType = 'story' | 'dialogue' | 'essay' | 'journal';
 
-export type StoryLength = 'short' | 'medium';
+/** Approximate target Traditional Chinese character count (or legacy 'short' | 'medium') */
+export type StoryLength = number | 'short' | 'medium';
 
 export type AppView = 'reader' | 'translator' | 'flashcards' | 'vocabulary' | 'grammar';
 

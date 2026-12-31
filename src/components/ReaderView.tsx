@@ -7,13 +7,16 @@ import {
   Sparkles,
   Trash2,
 } from 'lucide-react';
-import { generateStoryWithService } from '../services/aiService';
+import {
+  formatStoryLengthLabel,
+  generateStoryWithService,
+  getStoryLengthTier,
+} from '../services/aiService';
 import type {
   AISettings,
   ContentType,
   GrammarTarget,
   StoryItem,
-  StoryLength,
   VocabList,
   VocabSource,
   WordStatus,
@@ -59,6 +62,13 @@ const CONTENT_TYPES: { value: ContentType; label: string }[] = [
   { value: 'journal', label: 'Journal Entry' },
 ];
 
+const LENGTH_PRESETS: { chars: number; label: string }[] = [
+  { chars: 100, label: '~100 Micro' },
+  { chars: 300, label: '~300 Med' },
+  { chars: 600, label: '~600 Long' },
+  { chars: 1000, label: '~1000 Ext' },
+];
+
 export function ReaderView({
   sources,
   lists,
@@ -75,7 +85,7 @@ export function ReaderView({
   onNotify,
 }: ReaderViewProps) {
   const [contentType, setContentType] = useState<ContentType>('story');
-  const [length, setLength] = useState<StoryLength>('short');
+  const [length, setLength] = useState<number>(200);
   const [unknownBudget, setUnknownBudget] = useState<number>(10);
   const [prioritizeReview, setPrioritizeReview] = useState<boolean>(true);
   const [topic, setTopic] = useState<string>('');
@@ -337,26 +347,48 @@ export function ReaderView({
                 </div>
               </div>
 
-              {/* Target Length */}
+              {/* Target Length Slider (ROM) */}
               <div>
-                <span className="field-label">Target Length</span>
-                <div className="segmented" style={{ width: '100%' }}>
-                  <button
-                    type="button"
-                    className={`segmented-btn ${length === 'short' ? 'active' : ''}`}
-                    style={{ flex: 1 }}
-                    onClick={() => setLength('short')}
-                  >
-                    Short (~150 chars)
-                  </button>
-                  <button
-                    type="button"
-                    className={`segmented-btn ${length === 'medium' ? 'active' : ''}`}
-                    style={{ flex: 1 }}
-                    onClick={() => setLength('medium')}
-                  >
-                    Medium (~300 chars)
-                  </button>
+                <div className="row-between" style={{ marginBottom: 4 }}>
+                  <label htmlFor="target-length-slider" className="field-label" style={{ margin: 0 }}>
+                    Target Length (Approx.)
+                  </label>
+                  <span className="tag">
+                    ~{length} chars · {getStoryLengthTier(length)}
+                  </span>
+                </div>
+                <input
+                  id="target-length-slider"
+                  type="range"
+                  min={100}
+                  max={1000}
+                  step={50}
+                  value={length}
+                  onChange={(e) => setLength(Number(e.target.value))}
+                />
+                <div
+                  className="row-between"
+                  style={{ fontSize: 11.5, color: 'var(--ink-muted)', marginTop: 2 }}
+                >
+                  {LENGTH_PRESETS.map((preset) => (
+                    <button
+                      key={preset.chars}
+                      type="button"
+                      onClick={() => setLength(preset.chars)}
+                      style={{
+                        border: 'none',
+                        background: 'transparent',
+                        padding: '1px 2px',
+                        fontSize: 11.5,
+                        cursor: 'pointer',
+                        color:
+                          length === preset.chars ? 'var(--accent-jade)' : 'var(--ink-muted)',
+                        fontWeight: length === preset.chars ? 700 : 400,
+                      }}
+                    >
+                      {preset.label}
+                    </button>
+                  ))}
                 </div>
               </div>
 
@@ -476,7 +508,7 @@ export function ReaderView({
                           </div>
                           <div style={{ fontSize: 11.5, color: 'var(--ink-muted)', marginTop: 2 }}>
                             {CONTENT_TYPES.find((c) => c.value === st.contentType)?.label} ·{' '}
-                            {st.length === 'short' ? 'Short' : 'Medium'}
+                            {formatStoryLengthLabel(st.length)}
                           </div>
                         </button>
                         {stories.length > 1 && (
