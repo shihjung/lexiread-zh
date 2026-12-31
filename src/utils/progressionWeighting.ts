@@ -428,3 +428,55 @@ export function sampleProgressionWeightedGrammar(
     combined: [...advancedGrammar, ...supportingGrammar],
   };
 }
+
+/**
+ * Infer the learner's overall Taiwanese Mandarin reading proficiency level from
+ * their highest active vocabulary and grammar lists so the LLM writes naturally
+ * at the right level (without restricting itself strictly to listed words).
+ */
+export function inferLearnerProficiency(
+  words: DeduplicatedWord[],
+  grammarList: GrammarTarget[]
+): string {
+  let maxScore = 0;
+
+  for (const w of words) {
+    const active = w.memberships.filter((m) => m.enabled);
+    const list = active.length > 0 ? active : w.memberships;
+    for (const m of list) {
+      const info = getListProgression(m.listId, m.sourceId, m.label);
+      if (!info.isLearnedFromReading && info.score > maxScore) {
+        maxScore = info.score;
+      }
+    }
+  }
+
+  for (const g of grammarList) {
+    if (!g.enabled) continue;
+    const info = getListProgression(g.listId ?? '', g.sourceId, g.notes);
+    if (!info.isLearnedFromReading && info.score > maxScore) {
+      maxScore = info.score;
+    }
+  }
+
+  if (maxScore === 0) {
+    return 'Elementary–Intermediate everyday Taiwanese Mandarin (CEFR A2–B1)';
+  }
+  if (maxScore < 175) {
+    return 'Novice–Elementary Taiwanese Mandarin (CEFR A1 · around Dangdai Book 1 / TOCFL Level 1)';
+  }
+  if (maxScore < 275) {
+    return 'Upper-Elementary Taiwanese Mandarin (CEFR A2 · around Dangdai Book 2 / TOCFL Level 2)';
+  }
+  if (maxScore < 380) {
+    return 'Intermediate Taiwanese Mandarin (CEFR B1 · around Dangdai Book 3 / TOCFL Level 3)';
+  }
+  if (maxScore < 480) {
+    return 'Upper-Intermediate Taiwanese Mandarin (CEFR B2 · around Dangdai Book 4 / TOCFL Level 4)';
+  }
+  if (maxScore < 590) {
+    return 'Advanced Taiwanese Mandarin (CEFR B2–C1 · around Dangdai Book 5 / TOCFL Level 5)';
+  }
+  return 'High-Advanced / Authentic Discourse Taiwanese Mandarin (CEFR C1 · around Dangdai Book 6)';
+}
+
