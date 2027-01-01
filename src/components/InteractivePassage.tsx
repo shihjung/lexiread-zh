@@ -18,6 +18,7 @@ import type {
   WordStatus,
   WordToken,
 } from '../types';
+import { countHanziInParagraphs } from '../services/aiService';
 import { speakTaiwaneseMandarin, stopSpeaking } from '../utils/speech';
 import {
   computeReadingCoverage,
@@ -91,6 +92,8 @@ export function InteractivePassage({
     () => computeReadingCoverage(paragraphs, vocabIndex, activeGrammar),
     [paragraphs, vocabIndex, activeGrammar]
   );
+
+  const hanziCount = useMemo(() => countHanziInParagraphs(paragraphs), [paragraphs]);
 
   const fullPlainText = useMemo(
     () =>
@@ -316,7 +319,7 @@ export function InteractivePassage({
             Estimated Known Coverage:{' '}
             <span style={{ color: 'var(--accent-jade)', fontSize: 16 }}>{coverage.knownPercent}%</span>
             <span style={{ fontWeight: 400, color: 'var(--ink-muted)', marginLeft: 8, fontSize: 12.5 }}>
-              ({coverage.totalWords} whole-word tokens)
+              ({hanziCount} chars · {coverage.totalWords} words)
             </span>
           </div>
           <div className="row-wrap" style={{ fontSize: 12 }}>

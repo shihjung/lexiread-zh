@@ -12,9 +12,10 @@ import type {
   WordToken,
 } from '../types';
 import {
-  inferLearnerProficiency,
-  sampleProgressionWeightedGrammar,
-  sampleProgressionWeightedVocab,
+  buildThreeTierGrammarPlan,
+  buildThreeTierVocabPlan,
+  type ThreeTierGrammarPlan,
+  type ThreeTierVocabPlan,
 } from '../utils/progressionWeighting';
 import { generateDemoAdaptation, generateDemoStory } from './demoContent';
 import { enrichGrammarInDemoMode, enrichWordsInDemoMode } from './demoDictionary';
@@ -26,8 +27,12 @@ export interface StoryGenerationRequest {
   unknownBudget: number;
   prioritizeReview: boolean;
   knownWords: DeduplicatedWord[];
+  /** Full library of words (active + disabled) used strictly to build Tier 2 near-term next-level i+1 pool */
+  allWords?: DeduplicatedWord[];
   reviewWords: DeduplicatedWord[];
   activeGrammar: GrammarTarget[];
+  /** Full grammar catalog (active + disabled) used strictly to build Tier 2 near-term next-level i+1 grammar */
+  allGrammar?: GrammarTarget[];
   priorityVocabLabel?: string;
   priorityVocabWords?: DeduplicatedWord[];
   priorityGrammarLabel?: string;
@@ -40,8 +45,10 @@ export interface TextAdaptationRequest {
   knownWordEmphasis: number;
   prioritizeReview: boolean;
   knownWords: DeduplicatedWord[];
+  allWords?: DeduplicatedWord[];
   reviewWords: DeduplicatedWord[];
   activeGrammar: GrammarTarget[];
+  allGrammar?: GrammarTarget[];
   priorityVocabLabel?: string;
   priorityVocabWords?: DeduplicatedWord[];
   priorityGrammarLabel?: string;
@@ -55,6 +62,129 @@ const CONTENT_TYPE_LABELS: Record<ContentType, string> = {
   journal: 'Journal Entry (日記隨筆)',
 };
 
+// ---- Strict Gemini Structured Output Schemas (OpenAPI 3.0 subset) ----
+
+const WORD_TOKEN_SCHEMA = {
+  type: 'OBJECT',
+  properties: {
+    text: { type: 'STRING' },
+    zhuyin: { type: 'STRING' },
+    pinyin: { type: 'STRING' },
+    meaning: { type: 'STRING' },
+    pos: { type: 'STRING' },
+    isPunctuation: { type: 'BOOLEAN' },
+  },
+  required: ['text'],
+};
+
+const PARAGRAPH_SCHEMA = {
+  type: 'OBJECT',
+  properties: {
+    speaker: { type: 'STRING' },
+    tokens: {
+      type: 'ARRAY',
+      items: WORD_TOKEN_SCHEMA,
+    },
+  },
+  required: ['tokens'],
+};
+
+const STORY_RESPONSE_SCHEMA = {
+  type: 'OBJECT',
+  properties: {
+    title: { type: 'STRING' },
+    titleZhuyin: { type: 'STRING' },
+    englishSummary: { type: 'STRING' },
+    grammarUsed: { type: 'ARRAY', items: { type: 'STRING' } },
+    reviewWordsIncluded: { type: 'ARRAY', items: { type: 'STRING' } },
+    priorityWordsIncluded: { type: 'ARRAY', items: { type: 'STRING' } },
+    paragraphs: { type: 'ARRAY', items: PARAGRAPH_SCHEMA },
+  },
+  required: ['title', 'englishSummary', 'paragraphs'],
+};
+
+const CONTINUATION_RESPONSE_SCHEMA = {
+  type: 'OBJECT',
+  properties: {
+    paragraphs: { type: 'ARRAY', items: PARAGRAPH_SCHEMA },
+    englishSummary: { type: 'STRING' },
+    grammarUsed: { type: 'ARRAY', items: { type: 'STRING' } },
+    reviewWordsIncluded: { type: 'ARRAY', items: { type: 'STRING' } },
+    priorityWordsIncluded: { type: 'ARRAY', items: { type: 'STRING' } },
+  },
+  required: ['paragraphs'],
+};
+
+const ADAPTATION_RESPONSE_SCHEMA = {
+  type: 'OBJECT',
+  properties: {
+    title: { type: 'STRING' },
+    englishSummary: { type: 'STRING' },
+    grammarUsed: { type: 'ARRAY', items: { type: 'STRING' } },
+    adaptations: {
+      type: 'ARRAY',
+      items: {
+        type: 'OBJECT',
+        properties: {
+          original: { type: 'STRING' },
+          adapted: { type: 'STRING' },
+          zhuyin: { type: 'STRING' },
+          pinyin: { type: 'STRING' },
+          reason: { type: 'STRING' },
+        },
+        required: ['original', 'adapted', 'reason'],
+      },
+    },
+    paragraphs: { type: 'ARRAY', items: PARAGRAPH_SCHEMA },
+  },
+  required: ['title', 'englishSummary', 'paragraphs'],
+};
+
+const WORD_ENRICH_SCHEMA = {
+  type: 'OBJECT',
+  properties: {
+    entries: {
+      type: 'ARRAY',
+      items: {
+        type: 'OBJECT',
+        properties: {
+          hanzi: { type: 'STRING' },
+          zhuyin: { type: 'STRING' },
+          pinyin: { type: 'STRING' },
+          meaning: { type: 'STRING' },
+          pos: { type: 'STRING' },
+          notes: { type: 'STRING' },
+        },
+        required: ['hanzi', 'zhuyin', 'pinyin', 'meaning'],
+      },
+    },
+  },
+  required: ['entries'],
+};
+
+const GRAMMAR_ENRICH_SCHEMA = {
+  type: 'OBJECT',
+  properties: {
+    grammar: {
+      type: 'ARRAY',
+      items: {
+        type: 'OBJECT',
+        properties: {
+          pattern: { type: 'STRING' },
+          title: { type: 'STRING' },
+          notes: { type: 'STRING' },
+          example: { type: 'STRING' },
+          exampleZhuyin: { type: 'STRING' },
+          exampleEnglish: { type: 'STRING' },
+          matchHints: { type: 'ARRAY', items: { type: 'STRING' } },
+        },
+        required: ['pattern', 'title', 'notes', 'example'],
+      },
+    },
+  },
+  required: ['grammar'],
+};
+
 /**
  * Core Taiwanese Mandarin system prompt shared by Story Generation & Graded Adaptation.
  */
@@ -66,9 +196,9 @@ export function buildTaiwaneseSystemPrompt(): string {
     '2. TAIWANESE MANDARIN STANDARD: Use authentic Taiwanese Mandarin vocabulary, idioms, and natural phrasing — NOT Mainland Chinese equivalents. Examples: use 捷運 (not 地鐵), 便當 (not 盒飯), 螢幕 (not 屏幕), 軟體 (not 軟件), 部落格 (not 博客), 網路 (not 網絡), 公車 (not 公交車), 超商 (not 便利店), 計程車 (not 出租車), 影片 (not 視頻), 什麼時候 (not 啥時候), 垃圾 (ㄌㄜˋ ㄙㄜˋ), 和 (ㄏㄢˋ).',
     '3. WHOLE-WORD TOKENIZATION: Return structured JSON where every paragraph is an array of WHOLE-WORD tokens (e.g., {"text":"捷運",...}, {"text":"什麼時候",...}, {"text":"珍珠奶茶",...}). NEVER split multi-character words into isolated single characters. Punctuation marks should be separate tokens with "isPunctuation": true.',
     '4. ZHUYIN PRIMARY: Every non-punctuation Chinese word token MUST include accurate Taiwanese MOE Zhuyin / Bopomofo (注音符號, space-separated per syllable, e.g., "ㄐㄧㄝˊ ㄩㄣˋ") as the primary phonetic field, alongside Hanyu Pinyin ("jiéyùn"), concise English meaning, and part of speech (pos).',
-    '5. NATURAL, LEVEL-CALIBRATED VOCABULARY (NON-RESTRICTIVE): NEVER restrict yourself strictly to words in the learner\'s lists. Use the active vocabulary & grammar lists to gauge the learner\'s overall Taiwanese Mandarin proficiency level, and feel completely free to use ANY natural, level-appropriate Taiwanese Mandarin words, collocations, and idioms that make the passage flow naturally. Treat the provided word lists purely as POSITIVE EXPOSURE TARGETS — giving extra natural exposure to the learner\'s MOST ADVANCED / NEWEST active books and levels (plus Priority Focus and Review/Hard words) because those are what they are actively studying right now.',
-    '6. NATURAL NATIVE GRAMMAR FIRST (NON-RESTRICTIVE): Always write natural, idiomatic, native-sounding Taiwanese Mandarin using whatever grammar fits the topic and inferred proficiency level best. NEVER produce awkward, robotic, or unnatural sentences just to avoid unlisted grammar or to force-fit a pattern. Treat active/priority grammar lists purely as POSITIVE EXPOSURE TARGETS — naturally favoring the learner\'s MOST ADVANCED / NEWEST active grammar patterns.',
-    '7. OUTPUT FORMAT: Respond with valid JSON ONLY (no markdown code fences or extra prose).',
+    '5. THREE-TIER VOCABULARY & STRICT LEVEL CEILING: Build the passage primarily from TIER 1 (Active Pool, strongly weighted toward the learner\'s newest/highest active lessons) plus basic particles/pronouns. Keep any unfamiliar i+1 words strictly within TIER 2 (the immediate next level/lessons) and NEVER jump ahead to advanced books or literary registers above the stated level ceiling. Apply an extra frequency boost to TIER 3 (Vocab Focus / Grammar Focus) and active Review/Hard words wherever they fit naturally.',
+    '6. NATURAL IDIOMATIC PHRASING WITHIN LEVEL CEILING: Always write smooth, natural, idiomatic Taiwanese Mandarin appropriate to the learner\'s active + immediate next level. Never write robotic or awkward sentences, and never jump to advanced literary idioms/chengyu or formal discourse far above the learner\'s selected books.',
+    '7. OUTPUT FORMAT: Respond with a single complete, valid JSON object ONLY (no markdown code fences, no explanations, no commentary).',
   ].join('\n');
 }
 
@@ -91,105 +221,220 @@ export function formatStoryLengthLabel(length: StoryLength): string {
   return `~${chars} chars · ${getStoryLengthTier(chars)}`;
 }
 
-export function buildStoryPrompt(req: StoryGenerationRequest): { system: string; user: string } {
-  const inferredLevel = inferLearnerProficiency(req.knownWords, req.activeGrammar);
+/**
+ * Count ONLY Chinese Hanzi characters inside paragraphs[].tokens[].text
+ * (excluding punctuation, spaces, JSON keys, Zhuyin, Pinyin, and English glosses).
+ */
+export function countHanziInParagraphs(paragraphs: ReadingParagraph[]): number {
+  let total = 0;
+  for (const para of paragraphs) {
+    for (const tk of para.tokens) {
+      if (tk.isPunctuation) continue;
+      const matches = tk.text.match(/[\u3400-\u9fff\uf900-\ufaff]/g);
+      if (matches) total += matches.length;
+    }
+  }
+  return total;
+}
 
-  const weightedKnown = sampleProgressionWeightedVocab(req.knownWords, 320);
-  const advancedKnown = weightedKnown.advancedWords.map((w) => w.hanzi);
-  const supportingKnown = weightedKnown.supportingWords.map((w) => w.hanzi);
+export function computeLengthPlan(targetChars: number): {
+  targetChars: number;
+  minAcceptable: number;
+  maxAcceptable: number;
+  paragraphCount: number;
+  charsPerParagraph: number;
+} {
+  const clamped = Math.max(100, Math.min(1000, Math.round(targetChars)));
+  const minAcceptable = Math.round(clamped * 0.8);
+  const maxAcceptable = Math.round(clamped * 1.2);
 
-  const weightedPriorityVocab = sampleProgressionWeightedVocab(req.priorityVocabWords ?? [], 100);
-  const priorityVocab = weightedPriorityVocab.combined.map((w) => w.hanzi);
+  let paragraphCount: number;
+  if (clamped <= 150) paragraphCount = 2;
+  else if (clamped <= 250) paragraphCount = 3;
+  else if (clamped <= 350) paragraphCount = 3;
+  else if (clamped <= 500) paragraphCount = 4;
+  else if (clamped <= 650) paragraphCount = 5;
+  else if (clamped <= 850) paragraphCount = 6;
+  else paragraphCount = 7;
 
-  const hardWords = req.reviewWords.filter((w) => w.status === 'hard').map((w) => w.hanzi);
-  const reviewWords = req.reviewWords.filter((w) => w.status === 'review').map((w) => w.hanzi);
+  const charsPerParagraph = Math.round(clamped / paragraphCount);
+  return {
+    targetChars: clamped,
+    minAcceptable,
+    maxAcceptable,
+    paragraphCount,
+    charsPerParagraph,
+  };
+}
 
-  const allEnabledGrammar = req.activeGrammar.filter((g) => g.enabled);
-  const weightedGrammar = sampleProgressionWeightedGrammar(allEnabledGrammar, 48);
-  const advancedGrammar = weightedGrammar.advancedGrammar.map((g) => `${g.pattern} (${g.title})`);
-  const supportingGrammar = weightedGrammar.supportingGrammar.map(
-    (g) => `${g.pattern} (${g.title})`
-  );
+function buildThreeTierPromptSections(
+  vocabPlan: ThreeTierVocabPlan,
+  grammarPlan: ThreeTierGrammarPlan,
+  options: {
+    unknownBudget: number;
+    prioritizeReview: boolean;
+    priorityVocabLabel?: string;
+    priorityGrammarLabel?: string;
+    isAdaptation?: boolean;
+  }
+): string[] {
+  const { primaryActive, nearTermStretch, focusBoost, scopedReviewWords, ceiling } = vocabPlan;
+  const {
+    primaryActive: primaryGrammar,
+    nearTermStretch: nearTermGrammar,
+    focusBoost: focusGrammar,
+  } = grammarPlan;
 
-  const weightedPriorityGrammar = sampleProgressionWeightedGrammar(
-    req.priorityGrammarTargets ?? [],
-    24
-  );
-  const priorityGrammar = weightedPriorityGrammar.combined.map(
-    (g) => `${g.pattern} (${g.title})`
-  );
+  const advancedKnown = primaryActive.advancedWords.map((w) => w.hanzi);
+  const supportingKnown = primaryActive.supportingWords.map((w) => w.hanzi);
+  const nearTermWords = nearTermStretch.map((w) => w.hanzi);
+  const focusWords = focusBoost.map((w) => w.hanzi);
 
-  const targetChars = resolveStoryTargetChars(req.length);
-  const minChars = Math.round((targetChars * 0.85) / 10) * 10;
-  const maxChars = Math.round((targetChars * 1.15) / 10) * 10;
-  const paraRange =
-    targetChars <= 150
-      ? '1–2 paragraphs'
-      : targetChars <= 250
-        ? '2–3 paragraphs'
-        : targetChars <= 450
-          ? '3–4 paragraphs'
-          : targetChars <= 700
-            ? '4–6 paragraphs'
-            : '6–9 paragraphs';
-  const targetCharRange = `Roughly ${minChars}–${maxChars} Traditional Chinese characters (~${targetChars} chars ROM, ${paraRange}); exact count is not required — prioritize natural pacing and flow`;
+  const hardWords = scopedReviewWords.filter((w) => w.status === 'hard').map((w) => w.hanzi);
+  const reviewWords = scopedReviewWords.filter((w) => w.status === 'review').map((w) => w.hanzi);
 
-  const vocabPoolLines: string[] = [];
+  const advancedGram = primaryGrammar.advancedGrammar.map((g) => `${g.pattern} (${g.title})`);
+  const supportingGram = primaryGrammar.supportingGrammar.map((g) => `${g.pattern} (${g.title})`);
+  const nearTermGram = nearTermGrammar.map((g) => `${g.pattern} (${g.title})`);
+  const focusGram = focusGrammar.map((g) => `${g.pattern} (${g.title})`);
+
+  const lines: string[] = [
+    `- Active Learner Level: ${ceiling.proficiencyLabel}`,
+    `- ${ceiling.ceilingWarning}`,
+    '',
+    '=== TIER 1: PRIMARY ACTIVE POOL (MAIN SOURCE — ~' +
+      `${Math.max(75, 100 - options.unknownBudget)}% of passage) ===`,
+    options.isAdaptation
+      ? 'Use these currently active words and grammar (plus basic foundational pronouns/particles) as the main basis of your adapted translation, keeping phrasing natural and idiomatic:'
+      : 'Build the passage primarily from these currently active words and grammar (plus basic foundational pronouns/particles), maximizing natural frequency of the newest active lessons:',
+  ];
+
   if (advancedKnown.length > 0 && supportingKnown.length > 0) {
-    vocabPoolLines.push(
-      `  • PRIMARY EXPOSURE TARGETS — NEWEST / MOST ADVANCED ACTIVE VOCABULARY (${advancedKnown.length} sampled from ${weightedKnown.advancedTierLabel || 'highest active level'}): Give extra natural exposure to words from this tier since the learner is actively studying them right now: [${advancedKnown.join('、')}]`
+    lines.push(
+      `  • Active Vocabulary — Highest/Newest Priority (${advancedKnown.length} from ${primaryActive.advancedTierLabel || 'top active level'}): [${advancedKnown.join('、')}]`
     );
-    vocabPoolLines.push(
-      `  • Supporting Earlier Vocabulary (${supportingKnown.length} weighted sample from ${weightedKnown.supportingTierLabel || 'earlier active levels'}): [${supportingKnown.join('、')}]`
+    lines.push(
+      `  • Active Vocabulary — Supporting Earlier Lessons (${supportingKnown.length} from ${primaryActive.supportingTierLabel || 'earlier active levels'}): [${supportingKnown.join('、')}]`
     );
   } else {
-    const allSample = [...advancedKnown, ...supportingKnown];
-    vocabPoolLines.push(
-      `  • Active Vocabulary Exposure Targets (${allSample.length} words, weighted toward newest chapters): ${allSample.join('、') || '(general beginner vocabulary)'}`
+    const allActive = [...advancedKnown, ...supportingKnown];
+    lines.push(
+      `  • Active Vocabulary (${allActive.length} words): [${allActive.join('、') || 'basic beginner vocabulary'}]`
     );
   }
 
-  const grammarPoolLines: string[] = [];
-  if (advancedGrammar.length > 0 && supportingGrammar.length > 0) {
-    grammarPoolLines.push(
-      `  • PRIMARY EXPOSURE TARGETS — NEWEST / MOST ADVANCED GRAMMAR (${advancedGrammar.length} from ${weightedGrammar.advancedTierLabel || 'highest active level'}): ${advancedGrammar.join('；')}`
+  if (advancedGram.length > 0 && supportingGram.length > 0) {
+    lines.push(
+      `  • Active Grammar — Highest/Newest Priority (${advancedGram.length} from ${primaryGrammar.advancedTierLabel || 'top active level'}): ${advancedGram.join('；')}`
     );
-    grammarPoolLines.push(
-      `  • Supporting Earlier Grammar (${supportingGrammar.length} from ${weightedGrammar.supportingTierLabel || 'earlier active levels'}): ${supportingGrammar.join('；')}`
+    lines.push(
+      `  • Active Grammar — Supporting Earlier Lessons (${supportingGram.length} from ${primaryGrammar.supportingTierLabel || 'earlier active levels'}): ${supportingGram.join('；')}`
     );
-  } else if (advancedGrammar.length + supportingGrammar.length > 0) {
-    const merged = [...advancedGrammar, ...supportingGrammar];
-    grammarPoolLines.push(
-      `  • Active Grammar Exposure Targets (${allEnabledGrammar.length} enabled, showing ${merged.length} weighted toward newest chapters): ${merged.join('；')}`
+  } else if (advancedGram.length + supportingGram.length > 0) {
+    const allGram = [...advancedGram, ...supportingGram];
+    lines.push(`  • Active Grammar (${allGram.length} patterns): ${allGram.join('；')}`);
+  } else {
+    lines.push('  • Active Grammar: Use simple, natural everyday Taiwanese sentence structures matching the active level.');
+  }
+
+  lines.push(
+    '',
+    `=== TIER 2: NEAR-TERM NEXT-LEVEL i+1 BUDGET (~${options.unknownBudget}% stretch — STRICTLY ${ceiling.nearTermLabel}) ===`,
+    `When introducing unfamiliar words or structures beyond Tier 1 so the text stays natural and hits ~${options.unknownBudget}% i+1 growth, draw ONLY from the immediate next level (${ceiling.nearTermLabel}) and NEVER jump ahead to higher books or advanced literary prose:`
+  );
+
+  if (nearTermWords.length > 0) {
+    lines.push(
+      `  • Allowed Near-Term Next-Level Vocabulary (${nearTermWords.length} from ${ceiling.nearTermLabel}): [${nearTermWords.join('、')}]`
     );
   } else {
-    grammarPoolLines.push(
-      '  • Grammar Exposure Targets: Use natural everyday Taiwanese sentence structures at the learner\'s level.'
+    lines.push(
+      `  • Allowed Near-Term Vocabulary: Keep any new words strictly at ${ceiling.nearTermLabel} difficulty.`
     );
   }
+
+  if (nearTermGram.length > 0) {
+    lines.push(
+      `  • Allowed Near-Term Next-Level Grammar (${nearTermGram.length} from ${ceiling.nearTermLabel}): ${nearTermGram.join('；')}`
+    );
+  }
+
+  lines.push(
+    '',
+    '=== TIER 3: SEPARATE FOCUS BOOST & REVIEW QUEUE (EXTRA FREQUENCY BOOST) ==='
+  );
+
+  if (focusWords.length > 0) {
+    lines.push(
+      `  • VOCABULARY FOCUS BOOST ("${options.priorityVocabLabel}", ${focusWords.length} words): Apply an extra frequency boost to weave several of these specifically selected focus words prominently and naturally into the passage: [${focusWords.join('、')}]`
+    );
+  } else {
+    lines.push('  • Vocabulary Focus Boost: None pinned (auto-favor the newest active lessons in Tier 1).');
+  }
+
+  if (focusGram.length > 0) {
+    lines.push(
+      `  • GRAMMAR FOCUS BOOST ("${options.priorityGrammarLabel}", ${focusGram.length} patterns): Apply an extra frequency boost to naturally showcase these selected grammar patterns: ${focusGram.join('；')}`
+    );
+  } else {
+    lines.push('  • Grammar Focus Boost: None pinned (auto-favor the newest active grammar in Tier 1).');
+  }
+
+  if (options.prioritizeReview && (hardWords.length > 0 || reviewWords.length > 0)) {
+    lines.push(
+      `  • REVIEW & HARD QUEUE BOOST (ceiling-scoped): Where natural, weave in Hard words: [${hardWords.join('、') || 'none'}] and Review words: [${reviewWords.join('、') || 'none'}].`
+    );
+  } else if (!options.prioritizeReview) {
+    lines.push('  • Review & Hard Queue Boost: Disabled.');
+  }
+
+  return lines;
+}
+
+export function buildStoryPrompt(
+  req: StoryGenerationRequest,
+  precomputed?: { vocabPlan: ThreeTierVocabPlan; grammarPlan: ThreeTierGrammarPlan }
+): { system: string; user: string } {
+  const vocabPlan =
+    precomputed?.vocabPlan ??
+    buildThreeTierVocabPlan({
+      activeWords: req.knownWords,
+      allWords: req.allWords,
+      activeGrammar: req.activeGrammar,
+      reviewWords: req.reviewWords,
+      priorityVocabWords: req.priorityVocabWords,
+    });
+
+  const grammarPlan =
+    precomputed?.grammarPlan ??
+    buildThreeTierGrammarPlan({
+      activeGrammar: req.activeGrammar,
+      allGrammar: req.allGrammar,
+      priorityGrammarTargets: req.priorityGrammarTargets,
+      ceiling: vocabPlan.ceiling,
+    });
+
+  const plan = computeLengthPlan(resolveStoryTargetChars(req.length));
+  const tierSections = buildThreeTierPromptSections(vocabPlan, grammarPlan, {
+    unknownBudget: req.unknownBudget,
+    prioritizeReview: req.prioritizeReview,
+    priorityVocabLabel: req.priorityVocabLabel,
+    priorityGrammarLabel: req.priorityGrammarLabel,
+  });
 
   const user = [
-    `Create an engaging Taiwanese Mandarin reading piece that feels natural and authentic to a native Taiwanese speaker.`,
+    'Create an engaging Taiwanese Mandarin reading passage that sounds completely natural while respecting the learner\'s active level ceiling and exact Chinese character length target.',
     `- Content Type: ${CONTENT_TYPE_LABELS[req.contentType]}`,
-    `- Target Length: ${targetCharRange}`,
-    `- Inferred Learner Proficiency Level: ${inferredLevel}`,
-    `- Difficulty & Stretch Calibration (~${req.unknownBudget}% stretch): Write naturally at the inferred proficiency level above. Feel completely free to use ANY natural, level-appropriate Taiwanese Mandarin words and expressions (even if not listed below) so the text flows smoothly, while sprinkling in roughly ~${req.unknownBudget}% slightly above-level/unfamiliar stretch words for natural i+1 growth.`,
     req.topic?.trim() ? `- Topic / Tone: ${req.topic.trim()}` : '- Topic / Tone: Authentic everyday life in Taiwan',
-    '- VOCABULARY GUIDELINE (NON-RESTRICTIVE EXPOSURE TARGETS — NOT AN ALLOWLIST): Never force awkward wording just to stay inside these lists. Simply look for natural places to weave in words from the learner\'s newest/most advanced lists below so they get meaningful exposure to what they are currently studying:',
-    ...vocabPoolLines,
-    priorityVocab.length > 0
-      ? `  • VOCABULARY PRIORITY FOCUS ("${req.priorityVocabLabel}", ${priorityVocab.length} words weighted toward newest chapters): Give extra natural exposure to words from this priority set where they fit the story: [${priorityVocab.join('、')}].`
-      : '  • Vocabulary Priority Focus: Auto-weighted toward the learner\'s newest/most advanced active books and levels above.',
-    req.prioritizeReview
-      ? `- PRIORITIZE REVIEW & HARD WORDS (ENABLED): Where natural, weave in these Hard words (highest priority): [${hardWords.join('、') || 'none'}] and Review words: [${reviewWords.join('、') || 'none'}].`
-      : '- Prioritize Review/Hard words: Disabled.',
-    '- GRAMMAR GUIDELINE (NATURAL FIRST, NON-RESTRICTIVE): Always use whatever Mandarin grammar sounds most natural and native at the inferred level. Never distort phrasing to avoid unlisted grammar or force a pattern; simply treat the patterns below as positive exposure targets weighted toward the learner\'s newest/most advanced lessons:',
-    priorityGrammar.length > 0
-      ? `  • GRAMMAR PRIORITY PRACTICE ("${req.priorityGrammarLabel}"): Where natural, weave in these priority grammar patterns: [${priorityGrammar.join('；')}].`
-      : '  • Grammar Priority Practice: Auto-weighted toward the newest/most advanced active grammar patterns below.',
-    ...grammarPoolLines,
     '',
-    'Return strict JSON with this exact schema:',
+    '=== CRITICAL LENGTH REQUIREMENT (HANZI CHARACTERS ONLY) ===',
+    `- Target Chinese Character Count: Write approximately ${plan.targetChars} Traditional Chinese Hanzi characters (acceptable range: ${plan.minAcceptable}–${plan.maxAcceptable} Hanzi).`,
+    '- COUNTING RULE: Count ONLY Chinese characters (漢字) inside paragraphs[].tokens[].text. Do NOT count punctuation (，。！？), spaces, JSON keys, Zhuyin, Pinyin, or English glosses toward the character target. Even though the JSON payload is long, the Chinese text itself MUST reach the target Hanzi count.',
+    `- PARAGRAPH STRUCTURE: Write ${plan.paragraphCount} well-developed paragraphs, with roughly ${plan.charsPerParagraph} Chinese characters per paragraph (minimum ${Math.max(40, Math.round(plan.minAcceptable / plan.paragraphCount))} Hanzi per paragraph). Do NOT wrap up early.`,
+    '',
+    ...tierSections,
+    '',
+    'Return ONLY a single valid JSON object matching this exact schema:',
     '{',
     '  "title": "Traditional Chinese title",',
     '  "titleZhuyin": "Zhuyin for title",',
@@ -212,84 +457,101 @@ export function buildStoryPrompt(req: StoryGenerationRequest): { system: string;
   return { system: buildTaiwaneseSystemPrompt(), user };
 }
 
-export function buildAdaptationPrompt(req: TextAdaptationRequest): { system: string; user: string } {
-  const inferredLevel = inferLearnerProficiency(req.knownWords, req.activeGrammar);
+function buildStoryContinuationPrompt(
+  req: StoryGenerationRequest,
+  existingTitle: string,
+  existingParagraphs: ReadingParagraph[],
+  currentHanzi: number,
+  remainingHanzi: number,
+  vocabPlan: ThreeTierVocabPlan,
+  grammarPlan: ThreeTierGrammarPlan
+): { system: string; user: string } {
+  const existingText = existingParagraphs
+    .map((p) => `${p.speaker ? `${p.speaker}：` : ''}${p.tokens.map((t) => t.text).join('')}`)
+    .join('\n');
 
-  const weightedKnown = sampleProgressionWeightedVocab(req.knownWords, 320);
-  const advancedKnown = weightedKnown.advancedWords.map((w) => w.hanzi);
-  const supportingKnown = weightedKnown.supportingWords.map((w) => w.hanzi);
+  const extraParagraphCount = Math.max(1, Math.min(4, Math.ceil(remainingHanzi / 110)));
+  const charsPerExtraPara = Math.round(remainingHanzi / extraParagraphCount);
+  const minExtra = Math.round(remainingHanzi * 0.85);
 
-  const weightedPriorityVocab = sampleProgressionWeightedVocab(req.priorityVocabWords ?? [], 100);
-  const priorityVocab = weightedPriorityVocab.combined.map((w) => w.hanzi);
-
-  const hardWords = req.reviewWords.filter((w) => w.status === 'hard').map((w) => w.hanzi);
-  const reviewWords = req.reviewWords.filter((w) => w.status === 'review').map((w) => w.hanzi);
-
-  const allEnabledGrammar = req.activeGrammar.filter((g) => g.enabled);
-  const weightedGrammar = sampleProgressionWeightedGrammar(allEnabledGrammar, 48);
-  const advancedGrammar = weightedGrammar.advancedGrammar.map((g) => `${g.pattern} (${g.title})`);
-  const supportingGrammar = weightedGrammar.supportingGrammar.map(
-    (g) => `${g.pattern} (${g.title})`
-  );
-
-  const weightedPriorityGrammar = sampleProgressionWeightedGrammar(
-    req.priorityGrammarTargets ?? [],
-    24
-  );
-  const priorityGrammar = weightedPriorityGrammar.combined.map(
-    (g) => `${g.pattern} (${g.title})`
-  );
-
-  const vocabPoolLines: string[] = [];
-  if (advancedKnown.length > 0 && supportingKnown.length > 0) {
-    vocabPoolLines.push(
-      `  • PRIMARY EXPOSURE TARGETS — NEWEST / MOST ADVANCED ACTIVE VOCABULARY (${advancedKnown.length} sampled from ${weightedKnown.advancedTierLabel || 'highest active level'}): When multiple natural Taiwanese phrasings fit the source meaning, prefer words from this tier over simpler beginner synonyms: [${advancedKnown.join('、')}]`
-    );
-    vocabPoolLines.push(
-      `  • Supporting Earlier Vocabulary (${supportingKnown.length} weighted sample from ${weightedKnown.supportingTierLabel || 'earlier active levels'}): [${supportingKnown.join('、')}]`
-    );
-  } else {
-    const allSample = [...advancedKnown, ...supportingKnown];
-    vocabPoolLines.push(
-      `  • Active Vocabulary Exposure Targets (${allSample.length} words, weighted toward newest chapters): ${allSample.join('、') || '(general beginner vocabulary)'}`
-    );
-  }
-
-  const grammarPoolLines: string[] = [];
-  if (advancedGrammar.length > 0 && supportingGrammar.length > 0) {
-    grammarPoolLines.push(
-      `  • PRIMARY EXPOSURE TARGETS — NEWEST / MOST ADVANCED GRAMMAR (${advancedGrammar.length} from ${weightedGrammar.advancedTierLabel || 'highest active level'}): ${advancedGrammar.join('；')}`
-    );
-    grammarPoolLines.push(
-      `  • Supporting Earlier Grammar (${supportingGrammar.length} from ${weightedGrammar.supportingTierLabel || 'earlier active levels'}): ${supportingGrammar.join('；')}`
-    );
-  } else if (advancedGrammar.length + supportingGrammar.length > 0) {
-    const merged = [...advancedGrammar, ...supportingGrammar];
-    grammarPoolLines.push(
-      `  • Active Grammar Exposure Targets (${merged.length} weighted toward newest chapters): ${merged.join('；')}`
-    );
-  } else {
-    grammarPoolLines.push('  • Grammar Exposure Targets: Natural clear sentences at the learner\'s level.');
-  }
+  const tierSections = buildThreeTierPromptSections(vocabPlan, grammarPlan, {
+    unknownBudget: req.unknownBudget,
+    prioritizeReview: req.prioritizeReview,
+    priorityVocabLabel: req.priorityVocabLabel,
+    priorityGrammarLabel: req.priorityGrammarLabel,
+  });
 
   const user = [
-    'Translate and/or adapt the source text below into natural, native-sounding Traditional Chinese (Taiwanese Mandarin / 臺灣華語) calibrated to the learner\'s level.',
+    `Continue and naturally expand the Taiwanese Mandarin ${CONTENT_TYPE_LABELS[req.contentType]} below so the combined passage reaches the target length.`,
+    `- Title: ${existingTitle}`,
+    req.topic?.trim() ? `- Topic / Tone: ${req.topic.trim()}` : '- Topic / Tone: Authentic everyday life in Taiwan',
+    '',
+    'EXISTING PASSAGE WRITTEN SO FAR (DO NOT REPEAT THESE PARAGRAPHS — OUTPUT ONLY NEW CONTINUATION PARAGRAPHS):',
+    '"""',
+    existingText,
+    '"""',
+    '',
+    '=== CRITICAL CONTINUATION LENGTH REQUIREMENT ===',
+    `- The passage so far only has ${currentHanzi} Chinese Hanzi characters, which is shorter than the target.`,
+    `- Write ${extraParagraphCount} NEW seamless continuation paragraph(s) adding AT LEAST ${minExtra} and ideally ~${remainingHanzi} NEW Traditional Chinese Hanzi characters (~${charsPerExtraPara} Hanzi per new paragraph).`,
+    '- Count ONLY Chinese Hanzi characters inside paragraphs[].tokens[].text (exclude punctuation, JSON keys, Zhuyin, Pinyin, and English).',
+    '- Maintain the exact same characters, voice, speaker format (if dialogue), and natural ending.',
+    '',
+    ...tierSections,
+    '',
+    'Return ONLY a single valid JSON object with the NEW continuation paragraphs and an updated English summary of the full passage:',
+    '{',
+    '  "paragraphs": [',
+    '    {',
+    '      "speaker": "optional speaker name for dialogue only",',
+    '      "tokens": [',
+    '        { "text": "捷運", "zhuyin": "ㄐㄧㄝˊ ㄩㄣˋ", "pinyin": "jiéyùn", "meaning": "MRT / metro (Taiwan)", "pos": "Noun" },',
+    '        { "text": "。", "isPunctuation": true }',
+    '      ]',
+    '    }',
+    '  ],',
+    '  "englishSummary": "Updated 2-3 sentence English summary covering the entire passage including the continuation",',
+    '  "grammarUsed": ["pattern name"],',
+    '  "reviewWordsIncluded": ["word1"],',
+    '  "priorityWordsIncluded": ["word1"]',
+    '}',
+  ].join('\n');
+
+  return { system: buildTaiwaneseSystemPrompt(), user };
+}
+
+export function buildAdaptationPrompt(req: TextAdaptationRequest): { system: string; user: string } {
+  const vocabPlan = buildThreeTierVocabPlan({
+    activeWords: req.knownWords,
+    allWords: req.allWords,
+    activeGrammar: req.activeGrammar,
+    reviewWords: req.reviewWords,
+    priorityVocabWords: req.priorityVocabWords,
+  });
+
+  const grammarPlan = buildThreeTierGrammarPlan({
+    activeGrammar: req.activeGrammar,
+    allGrammar: req.allGrammar,
+    priorityGrammarTargets: req.priorityGrammarTargets,
+    ceiling: vocabPlan.ceiling,
+  });
+
+  const unknownBudget = Math.max(5, Math.min(30, 100 - req.knownWordEmphasis));
+  const tierSections = buildThreeTierPromptSections(vocabPlan, grammarPlan, {
+    unknownBudget,
+    prioritizeReview: req.prioritizeReview,
+    priorityVocabLabel: req.priorityVocabLabel,
+    priorityGrammarLabel: req.priorityGrammarLabel,
+    isAdaptation: true,
+  });
+
+  const user = [
+    'Translate and/or adapt the source text below into natural, idiomatic Traditional Chinese (Taiwanese Mandarin / 臺灣華語) calibrated strictly to the learner\'s active level and immediate next-level ceiling.',
     `- Mode: ${req.mode === 'summary' ? 'Key Points Summary (concise 1–2 paragraphs capturing main ideas)' : 'Full Adapted Translation (preserve key details in clear, natural Taiwanese Mandarin)'}`,
-    `- Inferred Learner Proficiency Level: ${inferredLevel}`,
-    `- Comprehensibility Calibration (~${req.knownWordEmphasis}% target): Write naturally at the inferred level above. Do NOT restrict yourself strictly to the listed words — feel free to use any natural, level-appropriate Taiwanese Mandarin vocabulary needed to convey the source accurately and smoothly.`,
-    '- VOCABULARY GUIDELINE (NON-RESTRICTIVE EXPOSURE TARGETS — NOT AN ALLOWLIST): Prefer natural words from the learner\'s newest/most advanced active lists below when they fit the meaning smoothly:',
-    ...vocabPoolLines,
-    priorityVocab.length > 0
-      ? `  • VOCABULARY PRIORITY FOCUS ("${req.priorityVocabLabel}"): Prefer words from this priority set whenever they fit naturally: [${priorityVocab.join('、')}].`
-      : '  • Vocabulary Priority Focus: Auto-weighted toward the learner\'s newest/most advanced active books and levels above.',
-    req.prioritizeReview
-      ? `- PRIORITIZE REVIEW & HARD WORDS (ENABLED): Where natural, prefer these Hard words: [${hardWords.join('、') || 'none'}] and Review words: [${reviewWords.join('、') || 'none'}].`
-      : '- Prioritize Review/Hard words: Disabled.',
-    '- GRAMMAR GUIDELINE (NATURAL FIRST, NON-RESTRICTIVE): Always use natural, idiomatic Taiwanese Mandarin grammar that faithfully conveys the source meaning at the learner\'s inferred level. Never make sentences sound awkward just to avoid unlisted grammar; treat the patterns below strictly as positive exposure targets weighted toward the learner\'s newest/most advanced lessons:',
-    priorityGrammar.length > 0
-      ? `  • GRAMMAR PRIORITY PRACTICE ("${req.priorityGrammarLabel}"): Prefer using these grammar patterns where they fit naturally: [${priorityGrammar.join('；')}].`
-      : '  • Grammar Priority Practice: Auto-weighted toward the newest/most advanced active grammar patterns below.',
-    ...grammarPoolLines,
+    `- Comprehensibility Target: Aim for ~${req.knownWordEmphasis}% comprehension using Tier 1 Active vocabulary & grammar while staying faithful and natural.`,
+    '',
+    ...tierSections,
+    '',
     '- If the input is Simplified Chinese or Mainland Mandarin, convert to Traditional Chinese and localize vocabulary to Taiwanese Mandarin (e.g., 地鐵→捷運, 盒飯→便當, 屏幕→螢幕, 軟件→軟體, 博客→部落格).',
     '',
     'SOURCE TEXT:',
@@ -297,7 +559,7 @@ export function buildAdaptationPrompt(req: TextAdaptationRequest): { system: str
     req.sourceText.trim(),
     '"""',
     '',
-    'Return strict JSON with this exact schema:',
+    'Return ONLY a single valid JSON object matching this exact schema:',
     '{',
     '  "title": "Traditional Chinese title",',
     '  "englishSummary": "Brief English summary of the adapted passage",',
@@ -319,12 +581,112 @@ export function buildAdaptationPrompt(req: TextAdaptationRequest): { system: str
   return { system: buildTaiwaneseSystemPrompt(), user };
 }
 
-function extractJsonObject(raw: string): Record<string, unknown> {
-  const cleaned = raw.trim().replace(/^```(?:json)?\s*/i, '').replace(/```$/i, '').trim();
-  const firstBrace = cleaned.indexOf('{');
-  const lastBrace = cleaned.lastIndexOf('}');
-  const jsonSlice = firstBrace >= 0 && lastBrace > firstBrace ? cleaned.slice(firstBrace, lastBrace + 1) : cleaned;
-  return JSON.parse(jsonSlice) as Record<string, unknown>;
+/**
+ * Escape raw control characters (\n, \r, \t) occurring inside double-quoted JSON strings
+ * without disturbing valid structural whitespace outside strings.
+ */
+function sanitizeControlCharsInJsonStrings(input: string): string {
+  let out = '';
+  let inString = false;
+  let escaped = false;
+
+  for (let i = 0; i < input.length; i += 1) {
+    const ch = input[i];
+    if (escaped) {
+      out += ch;
+      escaped = false;
+      continue;
+    }
+    if (ch === '\\' && inString) {
+      out += ch;
+      escaped = true;
+      continue;
+    }
+    if (ch === '"') {
+      inString = !inString;
+      out += ch;
+      continue;
+    }
+    if (inString) {
+      if (ch === '\n') {
+        out += '\\n';
+        continue;
+      }
+      if (ch === '\r') {
+        out += '\\r';
+        continue;
+      }
+      if (ch === '\t') {
+        out += '\\t';
+        continue;
+      }
+      const code = ch.charCodeAt(0);
+      if (code < 0x20) {
+        continue;
+      }
+    }
+    out += ch;
+  }
+
+  return out;
+}
+
+/**
+ * Hardened JSON object extractor with fence stripping, plain-text refusal detection,
+ * trailing-comma cleanup, and control-character escaping.
+ */
+export function extractJsonObject(raw: string): Record<string, unknown> {
+  const withoutBom = raw.replace(/^\uFEFF/, '').trim();
+  if (!withoutBom) {
+    throw new Error('The AI returned an empty response. Please try again.');
+  }
+
+  // Strip fenced markdown blocks (handles ```json ... ``` even with brief prose before/after)
+  const fenceMatch = /```(?:json)?\s*([\s\S]*?)```/i.exec(withoutBom);
+  const candidate = (fenceMatch ? fenceMatch[1] : withoutBom)
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/```\s*$/i, '')
+    .trim();
+
+  const firstBrace = candidate.indexOf('{');
+  const lastBrace = candidate.lastIndexOf('}');
+
+  if (firstBrace < 0) {
+    // Plain-text refusal, safety message, or clarification instead of JSON
+    const snippet = candidate.replace(/\s+/g, ' ').slice(0, 160);
+    throw new Error(
+      `The AI responded with plain text instead of structured JSON: "${snippet}"`
+    );
+  }
+
+  if (lastBrace <= firstBrace) {
+    throw new Error(
+      'The AI response was truncated before closing its JSON object. Please try again.'
+    );
+  }
+
+  const jsonSlice = candidate.slice(firstBrace, lastBrace + 1);
+
+  try {
+    const parsed = JSON.parse(jsonSlice);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('AI response JSON root was not an object.');
+    }
+    return parsed as Record<string, unknown>;
+  } catch (firstErr) {
+    // Second pass: sanitize common LLM JSON glitches (raw newlines inside strings, trailing commas)
+    const sanitized = sanitizeControlCharsInJsonStrings(jsonSlice).replace(/,(\s*[}\]])/g, '$1');
+    try {
+      const parsed = JSON.parse(sanitized);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw new Error('AI response JSON root was not an object.');
+      }
+      return parsed as Record<string, unknown>;
+    } catch {
+      const reason = firstErr instanceof Error ? firstErr.message : 'Malformed JSON';
+      throw new Error(`Could not parse JSON from AI response (${reason}).`);
+    }
+  }
 }
 
 function sanitizeParagraphs(raw: unknown): ReadingParagraph[] {
@@ -360,21 +722,45 @@ function sanitizeParagraphs(raw: unknown): ReadingParagraph[] {
   return result;
 }
 
-async function callLLMJson(
+interface LLMCallOptions {
+  schema?: Record<string, unknown>;
+  maxOutputTokens?: number;
+  maxRetries?: number;
+  temperature?: number;
+  validate?: (parsed: Record<string, unknown>) => string | null;
+}
+
+interface RawLLMCallResult {
+  text: string;
+  truncated: boolean;
+  refusalReason?: string;
+}
+
+async function fetchGeminiOnce(
   settings: AISettings,
-  prompt: { system: string; user: string }
-): Promise<Record<string, unknown>> {
-  if (!settings.apiKey.trim()) {
-    throw new Error('No API key configured. Please enter an API key in Settings or switch back to Demo Mode.');
+  prompt: { system: string; user: string },
+  options: {
+    schema?: Record<string, unknown>;
+    maxOutputTokens: number;
+    temperature: number;
   }
+): Promise<RawLLMCallResult> {
+  const model = settings.model.trim() || 'gemini-2.5-flash';
+  const url =
+    settings.endpoint.trim() ||
+    `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
 
-  if (settings.mode === 'gemini') {
-    const model = settings.model.trim() || 'gemini-2.5-flash';
-    const url =
-      settings.endpoint.trim() ||
-      `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
+  const makeRequest = (includeSchema: boolean) => {
+    const generationConfig: Record<string, unknown> = {
+      responseMimeType: 'application/json',
+      temperature: options.temperature,
+      maxOutputTokens: options.maxOutputTokens,
+    };
+    if (includeSchema && options.schema) {
+      generationConfig.responseSchema = options.schema;
+    }
 
-    const response = await fetch(url, {
+    return fetch(url, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -383,26 +769,81 @@ async function callLLMJson(
       body: JSON.stringify({
         systemInstruction: { parts: [{ text: prompt.system }] },
         contents: [{ role: 'user', parts: [{ text: prompt.user }] }],
-        generationConfig: {
-          responseMimeType: 'application/json',
-          temperature: 0.4,
-        },
+        generationConfig,
       }),
     });
+  };
 
-    if (!response.ok) {
-      const errText = await response.text().catch(() => '');
-      throw new Error(`Gemini API request failed (${response.status}): ${errText.slice(0, 180)}`);
+  let response = await makeRequest(Boolean(options.schema));
+
+  // If a custom proxy or legacy Gemini model rejects responseSchema with 400, fall back to responseMimeType only
+  if (!response.ok && response.status === 400 && options.schema) {
+    const errText = await response.text().catch(() => '');
+    if (/schema|responseSchema|unknown name/i.test(errText)) {
+      response = await makeRequest(false);
+    } else {
+      throw new Error(`Gemini API request failed (${response.status}): ${errText.slice(0, 200)}`);
     }
-
-    const data = (await response.json()) as {
-      candidates?: { content?: { parts?: { text?: string }[] } }[];
-    };
-    const text = data.candidates?.[0]?.content?.parts?.[0]?.text;
-    if (!text) throw new Error('Gemini returned an empty response. Please check your model settings.');
-    return extractJsonObject(text);
   }
 
+  if (!response.ok) {
+    const errText = await response.text().catch(() => '');
+    throw new Error(`Gemini API request failed (${response.status}): ${errText.slice(0, 200)}`);
+  }
+
+  const data = (await response.json()) as {
+    promptFeedback?: { blockReason?: string };
+    candidates?: {
+      finishReason?: string;
+      content?: { parts?: { text?: string; thought?: boolean }[] };
+    }[];
+  };
+
+  if (data.promptFeedback?.blockReason) {
+    return {
+      text: '',
+      truncated: false,
+      refusalReason: `Gemini blocked this request (${data.promptFeedback.blockReason}). Try rephrasing your topic or input text.`,
+    };
+  }
+
+  const candidate = data.candidates?.[0];
+  const finishReason = candidate?.finishReason;
+  if (finishReason && ['SAFETY', 'RECITATION', 'PROHIBITED_CONTENT', 'BLOCKLIST'].includes(finishReason)) {
+    return {
+      text: '',
+      truncated: false,
+      refusalReason: `Gemini stopped generation due to content policy (${finishReason}). Try adjusting the topic.`,
+    };
+  }
+
+  const parts = candidate?.content?.parts ?? [];
+  // Filter out Gemini 2.5 thinking parts (`thought: true`) so only the actual JSON output is parsed
+  const nonThoughtText = parts
+    .filter((p) => !p.thought && typeof p.text === 'string')
+    .map((p) => p.text as string)
+    .join('\n')
+    .trim();
+  const fallbackText = parts
+    .filter((p) => typeof p.text === 'string')
+    .map((p) => p.text as string)
+    .join('\n')
+    .trim();
+
+  return {
+    text: nonThoughtText || fallbackText,
+    truncated: finishReason === 'MAX_TOKENS',
+  };
+}
+
+async function fetchOpenAICompatibleOnce(
+  settings: AISettings,
+  prompt: { system: string; user: string },
+  options: {
+    maxOutputTokens: number;
+    temperature: number;
+  }
+): Promise<RawLLMCallResult> {
   const endpoint = settings.endpoint.trim() || 'https://api.openai.com/v1/chat/completions';
   const model = settings.model.trim() || 'gpt-4o-mini';
 
@@ -414,7 +855,8 @@ async function callLLMJson(
     },
     body: JSON.stringify({
       model,
-      temperature: 0.4,
+      temperature: options.temperature,
+      max_tokens: Math.min(16384, options.maxOutputTokens),
       response_format: { type: 'json_object' },
       messages: [
         { role: 'system', content: prompt.system },
@@ -425,15 +867,113 @@ async function callLLMJson(
 
   if (!response.ok) {
     const errText = await response.text().catch(() => '');
-    throw new Error(`LLM API request failed (${response.status}): ${errText.slice(0, 180)}`);
+    throw new Error(`LLM API request failed (${response.status}): ${errText.slice(0, 200)}`);
   }
 
   const data = (await response.json()) as {
-    choices?: { message?: { content?: string } }[];
+    choices?: {
+      finish_reason?: string;
+      message?: { content?: string | null; refusal?: string | null };
+    }[];
   };
-  const content = data.choices?.[0]?.message?.content;
-  if (!content) throw new Error('The AI returned an empty response. Please try again.');
-  return extractJsonObject(content);
+
+  const choice = data.choices?.[0];
+  if (choice?.message?.refusal) {
+    return {
+      text: '',
+      truncated: false,
+      refusalReason: `The AI declined this request: ${choice.message.refusal}`,
+    };
+  }
+  if (choice?.finish_reason === 'content_filter') {
+    return {
+      text: '',
+      truncated: false,
+      refusalReason: 'The AI filtered this response due to content policy. Try rephrasing your topic.',
+    };
+  }
+
+  return {
+    text: (choice?.message?.content ?? '').trim(),
+    truncated: choice?.finish_reason === 'length',
+  };
+}
+
+async function callLLMJson(
+  settings: AISettings,
+  prompt: { system: string; user: string },
+  options: LLMCallOptions = {}
+): Promise<Record<string, unknown>> {
+  if (!settings.apiKey.trim()) {
+    throw new Error('No API key configured. Please enter an API key in Settings or switch back to Demo Mode.');
+  }
+
+  const maxRetries = options.maxRetries ?? 2;
+  const baseMaxOutputTokens = options.maxOutputTokens ?? 16384;
+  const baseTemperature = options.temperature ?? 0.4;
+
+  let lastError: Error | null = null;
+  let currentMaxTokens = baseMaxOutputTokens;
+
+  for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+    const effectivePrompt =
+      attempt === 0
+        ? prompt
+        : {
+            system: prompt.system,
+            user: [
+              prompt.user,
+              '',
+              `IMPORTANT RETRY CORRECTION (attempt ${attempt + 1}): Your previous output failed validation (${lastError?.message ?? 'invalid JSON'}). Return ONLY a single complete, strictly valid JSON object with double-quoted property names, properly escaped strings, no markdown fences, and non-empty required arrays.`,
+            ].join('\n'),
+          };
+
+    const temperature = Math.max(0.15, baseTemperature - attempt * 0.1);
+
+    const rawResult =
+      settings.mode === 'gemini'
+        ? await fetchGeminiOnce(settings, effectivePrompt, {
+            schema: options.schema,
+            maxOutputTokens: currentMaxTokens,
+            temperature,
+          })
+        : await fetchOpenAICompatibleOnce(settings, effectivePrompt, {
+            maxOutputTokens: currentMaxTokens,
+            temperature,
+          });
+
+    // Content-policy refusals should surface immediately without retrying
+    if (rawResult.refusalReason) {
+      throw new Error(rawResult.refusalReason);
+    }
+
+    if (!rawResult.text) {
+      lastError = new Error('The AI returned an empty response.');
+      continue;
+    }
+
+    try {
+      const parsed = extractJsonObject(rawResult.text);
+      if (options.validate) {
+        const validationError = options.validate(parsed);
+        if (validationError) {
+          lastError = new Error(validationError);
+          continue;
+        }
+      }
+      return parsed;
+    } catch (err) {
+      if (rawResult.truncated) {
+        // Bump output token limit on retry if response was cut off mid-JSON
+        currentMaxTokens = Math.min(32768, Math.round(currentMaxTokens * 1.5));
+        lastError = new Error('The AI response was truncated mid-JSON (hit output token limit).');
+      } else {
+        lastError = err instanceof Error ? err : new Error('Malformed JSON response from AI.');
+      }
+    }
+  }
+
+  throw lastError ?? new Error('Failed to obtain a valid JSON response from the AI. Please try again.');
 }
 
 /**
@@ -452,11 +992,9 @@ export async function enrichWordsWithAI(
     return enrichWordsInDemoMode(items, existingLookup);
   }
 
-  // Separate items that already have Zhuyin + meaning from those needing AI lookup
   const needsLookup = items.filter((it) => !it.zhuyin.trim() || !it.meaning.trim());
   const aiResultMap = new Map<string, EnrichedWordDraft>();
 
-  // Process in chunks of 30 words so large lists never hit token limits
   for (let offset = 0; offset < needsLookup.length; offset += 30) {
     const chunk = needsLookup.slice(offset, offset + 30);
     const system = [
@@ -477,7 +1015,17 @@ export async function enrichWordsWithAI(
       '}',
     ].join('\n');
 
-    const parsed = await callLLMJson(settings, { system, user });
+    const parsed = await callLLMJson(
+      settings,
+      { system, user },
+      {
+        schema: WORD_ENRICH_SCHEMA,
+        maxOutputTokens: 8192,
+        maxRetries: 2,
+        validate: (p) =>
+          Array.isArray(p.entries) ? null : 'Response missing "entries" array.',
+      }
+    );
     const entries = Array.isArray(parsed.entries) ? parsed.entries : [];
     for (const raw of entries) {
       if (!raw || typeof raw !== 'object') continue;
@@ -552,7 +1100,17 @@ export async function enrichGrammarWithAI(
     '}',
   ].join('\n');
 
-  const parsed = await callLLMJson(settings, { system, user });
+  const parsed = await callLLMJson(
+    settings,
+    { system, user },
+    {
+      schema: GRAMMAR_ENRICH_SCHEMA,
+      maxOutputTokens: 8192,
+      maxRetries: 2,
+      validate: (p) =>
+        Array.isArray(p.grammar) ? null : 'Response missing "grammar" array.',
+    }
+  );
   const arr = Array.isArray(parsed.grammar) ? parsed.grammar : [];
   return arr
     .filter((g) => g && typeof g === 'object')
@@ -595,34 +1153,124 @@ export async function generateStoryWithService(
     });
   }
 
-  const prompt = buildStoryPrompt(req);
-  const parsed = await callLLMJson(settings, prompt);
-  const paragraphs = sanitizeParagraphs(parsed.paragraphs);
+  const vocabPlan = buildThreeTierVocabPlan({
+    activeWords: req.knownWords,
+    allWords: req.allWords,
+    activeGrammar: req.activeGrammar,
+    reviewWords: req.reviewWords,
+    priorityVocabWords: req.priorityVocabWords,
+  });
+
+  const grammarPlan = buildThreeTierGrammarPlan({
+    activeGrammar: req.activeGrammar,
+    allGrammar: req.allGrammar,
+    priorityGrammarTargets: req.priorityGrammarTargets,
+    ceiling: vocabPlan.ceiling,
+  });
+
+  const targetChars = resolveStoryTargetChars(req.length);
+  const lengthPlan = computeLengthPlan(targetChars);
+  // Generous token ceiling: each Hanzi word token requires ~18-24 JSON tokens plus model thinking overhead
+  const outputTokenBudget = Math.min(32768, Math.max(16384, targetChars * 28 + 4096));
+
+  const prompt = buildStoryPrompt(req, { vocabPlan, grammarPlan });
+  const parsed = await callLLMJson(settings, prompt, {
+    schema: STORY_RESPONSE_SCHEMA,
+    maxOutputTokens: outputTokenBudget,
+    maxRetries: 2,
+    validate: (p) => {
+      const paras = sanitizeParagraphs(p.paragraphs);
+      if (paras.length === 0) {
+        return 'Could not parse whole-word tokenized paragraphs from the AI response.';
+      }
+      return null;
+    },
+  });
+
+  let paragraphs = sanitizeParagraphs(parsed.paragraphs);
   if (paragraphs.length === 0) {
     throw new Error('Could not parse whole-word tokenized paragraphs from the AI response. Please try again.');
   }
 
+  const title =
+    typeof parsed.title === 'string' && parsed.title.trim() ? parsed.title.trim() : '臺灣華語閱讀短文';
+  let englishSummary = typeof parsed.englishSummary === 'string' ? parsed.englishSummary : '';
+  const grammarUsedSet = new Set<string>(
+    Array.isArray(parsed.grammarUsed) ? parsed.grammarUsed.map(String) : []
+  );
+  const reviewIncludedSet = new Set<string>(
+    Array.isArray(parsed.reviewWordsIncluded) ? parsed.reviewWordsIncluded.map(String) : []
+  );
+  const priorityIncludedSet = new Set<string>(
+    Array.isArray(parsed.priorityWordsIncluded) ? parsed.priorityWordsIncluded.map(String) : []
+  );
+
+  // Post-generation length validation: if actual Hanzi count is < 80% of target,
+  // run up to 2 seamless continuation passes so the final passage reliably hits the requested length.
+  let currentHanzi = countHanziInParagraphs(paragraphs);
+  for (let pass = 0; pass < 2 && currentHanzi < lengthPlan.minAcceptable; pass += 1) {
+    const remaining = Math.max(60, lengthPlan.targetChars - currentHanzi);
+    const contPrompt = buildStoryContinuationPrompt(
+      req,
+      title,
+      paragraphs,
+      currentHanzi,
+      remaining,
+      vocabPlan,
+      grammarPlan
+    );
+
+    try {
+      const contParsed = await callLLMJson(settings, contPrompt, {
+        schema: CONTINUATION_RESPONSE_SCHEMA,
+        maxOutputTokens: Math.min(24576, Math.max(12288, remaining * 28 + 4096)),
+        maxRetries: 1,
+        validate: (p) => {
+          const extra = sanitizeParagraphs(p.paragraphs);
+          return extra.length > 0 ? null : 'Continuation returned empty paragraphs.';
+        },
+      });
+
+      const extraParagraphs = sanitizeParagraphs(contParsed.paragraphs);
+      const addedHanzi = countHanziInParagraphs(extraParagraphs);
+      if (addedHanzi < 15) break;
+
+      paragraphs = [...paragraphs, ...extraParagraphs];
+      currentHanzi += addedHanzi;
+
+      if (typeof contParsed.englishSummary === 'string' && contParsed.englishSummary.trim()) {
+        englishSummary = contParsed.englishSummary.trim();
+      }
+      if (Array.isArray(contParsed.grammarUsed)) {
+        contParsed.grammarUsed.forEach((g) => grammarUsedSet.add(String(g)));
+      }
+      if (Array.isArray(contParsed.reviewWordsIncluded)) {
+        contParsed.reviewWordsIncluded.forEach((w) => reviewIncludedSet.add(String(w)));
+      }
+      if (Array.isArray(contParsed.priorityWordsIncluded)) {
+        contParsed.priorityWordsIncluded.forEach((w) => priorityIncludedSet.add(String(w)));
+      }
+    } catch {
+      // Preserve the valid initial passage if an optional length-expansion call fails
+      break;
+    }
+  }
+
   return {
     id: `story-${Date.now()}`,
-    title: typeof parsed.title === 'string' && parsed.title.trim() ? parsed.title.trim() : '臺灣華語閱讀短文',
+    title,
     titleZhuyin: typeof parsed.titleZhuyin === 'string' ? parsed.titleZhuyin : undefined,
     contentType: req.contentType,
     length: req.length,
     topic: req.topic?.trim() || undefined,
     unknownBudget: req.unknownBudget,
     paragraphs,
-    englishSummary: typeof parsed.englishSummary === 'string' ? parsed.englishSummary : '',
-    grammarUsed: Array.isArray(parsed.grammarUsed)
-      ? parsed.grammarUsed.map(String)
-      : [],
-    reviewWordsIncluded: Array.isArray(parsed.reviewWordsIncluded)
-      ? parsed.reviewWordsIncluded.map(String)
-      : [],
+    englishSummary,
+    grammarUsed: Array.from(grammarUsedSet),
+    reviewWordsIncluded: Array.from(reviewIncludedSet),
     priorityVocabLabel: req.priorityVocabLabel,
     priorityGrammarLabel: req.priorityGrammarLabel,
-    priorityWordsIncluded: Array.isArray(parsed.priorityWordsIncluded)
-      ? parsed.priorityWordsIncluded.map(String)
-      : [],
+    priorityWordsIncluded: Array.from(priorityIncludedSet),
     createdAt: Date.now(),
     sourceMode: 'ai',
   };
@@ -649,7 +1297,23 @@ export async function adaptTextWithService(
   }
 
   const prompt = buildAdaptationPrompt(req);
-  const parsed = await callLLMJson(settings, prompt);
+  const estimatedOutputTokens = Math.min(
+    32768,
+    Math.max(16384, req.sourceText.trim().length * 16 + 4096)
+  );
+  const parsed = await callLLMJson(settings, prompt, {
+    schema: ADAPTATION_RESPONSE_SCHEMA,
+    maxOutputTokens: estimatedOutputTokens,
+    maxRetries: 2,
+    validate: (p) => {
+      const paras = sanitizeParagraphs(p.paragraphs);
+      if (paras.length === 0) {
+        return 'Could not parse whole-word tokenized paragraphs from the AI adaptation.';
+      }
+      return null;
+    },
+  });
+
   const paragraphs = sanitizeParagraphs(parsed.paragraphs);
   if (paragraphs.length === 0) {
     throw new Error('Could not parse whole-word tokenized paragraphs from the AI adaptation. Please try again.');
