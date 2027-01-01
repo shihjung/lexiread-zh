@@ -8,6 +8,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import {
+  countHanziInParagraphs,
   formatStoryLengthLabel,
   generateStoryWithService,
   getStoryLengthTier,
@@ -90,6 +91,7 @@ export function ReaderView({
   const [prioritizeReview, setPrioritizeReview] = useState<boolean>(true);
   const [topic, setTopic] = useState<string>('');
   const [generating, setGenerating] = useState<boolean>(false);
+  const [generatingStatus, setGeneratingStatus] = useState<string>('');
   const [errorMsg, setErrorMsg] = useState<string>('');
   const [activeStoryId, setActiveStoryId] = useState<string>(stories[0]?.id ?? '');
   const [mobileControlsOpen, setMobileControlsOpen] = useState<boolean>(true);
@@ -103,6 +105,7 @@ export function ReaderView({
 
   const handleGenerate = async () => {
     setGenerating(true);
+    setGeneratingStatus('Generating Taiwanese Mandarin…');
     setErrorMsg('');
     try {
       const pVocab = resolvePriorityVocab(
@@ -133,16 +136,19 @@ export function ReaderView({
           priorityVocabWords: pVocab.words,
           priorityGrammarLabel: pGrammar.label,
           priorityGrammarTargets: pGrammar.targets,
+          onProgress: (status) => setGeneratingStatus(status),
         },
         settings
       );
+      const actualHanzi = countHanziInParagraphs(story.paragraphs);
       onAddStory(story);
       setActiveStoryId(story.id);
-      onNotify(`Generated "${story.title}" and saved offline`);
+      onNotify(`Generated "${story.title}" (${actualHanzi} Hanzi) and saved offline`);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Failed to generate story. Please try again.');
     } finally {
       setGenerating(false);
+      setGeneratingStatus('');
     }
   };
 
@@ -459,7 +465,7 @@ export function ReaderView({
                 disabled={generating}
               >
                 {generating ? <Loader2 size={17} className="spin" /> : <Sparkles size={17} />}
-                {generating ? 'Generating Taiwanese Mandarin…' : 'Generate Reading Passage'}
+                {generating ? generatingStatus || 'Generating Taiwanese Mandarin…' : 'Generate Reading Passage'}
               </button>
             </div>
 

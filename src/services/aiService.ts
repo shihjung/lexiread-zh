@@ -37,6 +37,8 @@ export interface StoryGenerationRequest {
   priorityVocabWords?: DeduplicatedWord[];
   priorityGrammarLabel?: string;
   priorityGrammarTargets?: GrammarTarget[];
+  /** Optional progress callback for live status during generation / length expansion */
+  onProgress?: (status: string) => void;
 }
 
 export interface TextAdaptationRequest {
@@ -62,31 +64,33 @@ const CONTENT_TYPE_LABELS: Record<ContentType, string> = {
   journal: 'Journal Entry (日記隨筆)',
 };
 
-// ---- Strict Gemini Structured Output Schemas (OpenAPI 3.0 subset) ----
+// ---- Strict, Ultra-Compact Gemini Structured Output Schemas (OpenAPI 3.0 subset) ----
+// Using `paragraphs[].words: string[]` + deduplicated `glossary[]` cuts output token count by ~8x
+// compared to repeating 6-field JSON objects for every word occurrence, allowing LLMs to reliably
+// hit 500–1,000+ Chinese Hanzi targets without early stopping or mid-JSON truncation.
 
-const WORD_TOKEN_SCHEMA = {
-  type: 'OBJECT',
-  properties: {
-    text: { type: 'STRING' },
-    zhuyin: { type: 'STRING' },
-    pinyin: { type: 'STRING' },
-    meaning: { type: 'STRING' },
-    pos: { type: 'STRING' },
-    isPunctuation: { type: 'BOOLEAN' },
-  },
-  required: ['text'],
-};
-
-const PARAGRAPH_SCHEMA = {
+const COMPACT_PARAGRAPH_SCHEMA = {
   type: 'OBJECT',
   properties: {
     speaker: { type: 'STRING' },
-    tokens: {
+    words: {
       type: 'ARRAY',
-      items: WORD_TOKEN_SCHEMA,
+      items: { type: 'STRING' },
     },
   },
-  required: ['tokens'],
+  required: ['words'],
+};
+
+const GLOSSARY_ITEM_SCHEMA = {
+  type: 'OBJECT',
+  properties: {
+    w: { type: 'STRING' },
+    z: { type: 'STRING' },
+    p: { type: 'STRING' },
+    m: { type: 'STRING' },
+    pos: { type: 'STRING' },
+  },
+  required: ['w', 'z', 'p', 'm'],
 };
 
 const STORY_RESPONSE_SCHEMA = {
@@ -98,21 +102,23 @@ const STORY_RESPONSE_SCHEMA = {
     grammarUsed: { type: 'ARRAY', items: { type: 'STRING' } },
     reviewWordsIncluded: { type: 'ARRAY', items: { type: 'STRING' } },
     priorityWordsIncluded: { type: 'ARRAY', items: { type: 'STRING' } },
-    paragraphs: { type: 'ARRAY', items: PARAGRAPH_SCHEMA },
+    paragraphs: { type: 'ARRAY', items: COMPACT_PARAGRAPH_SCHEMA },
+    glossary: { type: 'ARRAY', items: GLOSSARY_ITEM_SCHEMA },
   },
-  required: ['title', 'englishSummary', 'paragraphs'],
+  required: ['title', 'englishSummary', 'paragraphs', 'glossary'],
 };
 
 const CONTINUATION_RESPONSE_SCHEMA = {
   type: 'OBJECT',
   properties: {
-    paragraphs: { type: 'ARRAY', items: PARAGRAPH_SCHEMA },
+    paragraphs: { type: 'ARRAY', items: COMPACT_PARAGRAPH_SCHEMA },
+    glossary: { type: 'ARRAY', items: GLOSSARY_ITEM_SCHEMA },
     englishSummary: { type: 'STRING' },
     grammarUsed: { type: 'ARRAY', items: { type: 'STRING' } },
     reviewWordsIncluded: { type: 'ARRAY', items: { type: 'STRING' } },
     priorityWordsIncluded: { type: 'ARRAY', items: { type: 'STRING' } },
   },
-  required: ['paragraphs'],
+  required: ['paragraphs', 'glossary'],
 };
 
 const ADAPTATION_RESPONSE_SCHEMA = {
@@ -135,9 +141,10 @@ const ADAPTATION_RESPONSE_SCHEMA = {
         required: ['original', 'adapted', 'reason'],
       },
     },
-    paragraphs: { type: 'ARRAY', items: PARAGRAPH_SCHEMA },
+    paragraphs: { type: 'ARRAY', items: COMPACT_PARAGRAPH_SCHEMA },
+    glossary: { type: 'ARRAY', items: GLOSSARY_ITEM_SCHEMA },
   },
-  required: ['title', 'englishSummary', 'paragraphs'],
+  required: ['title', 'englishSummary', 'paragraphs', 'glossary'],
 };
 
 const WORD_ENRICH_SCHEMA = {
@@ -194,8 +201,8 @@ export function buildTaiwaneseSystemPrompt(): string {
     'STRICT REQUIREMENTS (NON-NEGOTIABLE):',
     '1. TRADITIONAL CHINESE ONLY: Output 100% Traditional Chinese characters (繁體字 / 正體字). NEVER output any Simplified Chinese character.',
     '2. TAIWANESE MANDARIN STANDARD: Use authentic Taiwanese Mandarin vocabulary, idioms, and natural phrasing — NOT Mainland Chinese equivalents. Examples: use 捷運 (not 地鐵), 便當 (not 盒飯), 螢幕 (not 屏幕), 軟體 (not 軟件), 部落格 (not 博客), 網路 (not 網絡), 公車 (not 公交車), 超商 (not 便利店), 計程車 (not 出租車), 影片 (not 視頻), 什麼時候 (not 啥時候), 垃圾 (ㄌㄜˋ ㄙㄜˋ), 和 (ㄏㄢˋ).',
-    '3. WHOLE-WORD TOKENIZATION: Return structured JSON where every paragraph is an array of WHOLE-WORD tokens (e.g., {"text":"捷運",...}, {"text":"什麼時候",...}, {"text":"珍珠奶茶",...}). NEVER split multi-character words into isolated single characters. Punctuation marks should be separate tokens with "isPunctuation": true.',
-    '4. ZHUYIN PRIMARY: Every non-punctuation Chinese word token MUST include accurate Taiwanese MOE Zhuyin / Bopomofo (注音符號, space-separated per syllable, e.g., "ㄐㄧㄝˊ ㄩㄣˋ") as the primary phonetic field, alongside Hanyu Pinyin ("jiéyùn"), concise English meaning, and part of speech (pos).',
+    '3. WHOLE-WORD SEGMENTATION: In each paragraph, return "words" as an array of WHOLE-WORD Traditional Chinese strings and separate punctuation strings (e.g., ["今天", "我", "搭", "捷運", "去", "逛", "夜市", "。"]). NEVER split multi-character words into isolated single characters.',
+    '4. COMPACT UNIQUE GLOSSARY WITH ZHUYIN PRIMARY: In "glossary", list each unique Chinese word used in the passage ONCE with Taiwan MOE Zhuyin ("z", space-separated syllables e.g. "ㄐㄧㄝˊ ㄩㄣˋ"), tone-marked Pinyin ("p"), concise English meaning ("m"), and part of speech ("pos").',
     '5. THREE-TIER VOCABULARY & STRICT LEVEL CEILING: Build the passage primarily from TIER 1 (Active Pool, strongly weighted toward the learner\'s newest/highest active lessons) plus basic particles/pronouns. Keep any unfamiliar i+1 words strictly within TIER 2 (the immediate next level/lessons) and NEVER jump ahead to advanced books or literary registers above the stated level ceiling. Apply an extra frequency boost to TIER 3 (Vocab Focus / Grammar Focus) and active Review/Hard words wherever they fit naturally.',
     '6. NATURAL IDIOMATIC PHRASING WITHIN LEVEL CEILING: Always write smooth, natural, idiomatic Taiwanese Mandarin appropriate to the learner\'s active + immediate next level. Never write robotic or awkward sentences, and never jump to advanced literary idioms/chengyu or formal discourse far above the learner\'s selected books.',
     '7. OUTPUT FORMAT: Respond with a single complete, valid JSON object ONLY (no markdown code fences, no explanations, no commentary).',
@@ -222,8 +229,9 @@ export function formatStoryLengthLabel(length: StoryLength): string {
 }
 
 /**
- * Count ONLY Chinese Hanzi characters inside paragraphs[].tokens[].text
- * (excluding punctuation, spaces, JSON keys, Zhuyin, Pinyin, and English glosses).
+ * Count ONLY Chinese Hanzi characters inside paragraphs[].tokens[].text.
+ * Strictly excludes punctuation (，。！？ etc.), spaces, digits, Latin letters,
+ * JSON keys, Zhuyin, Pinyin, and English glosses.
  */
 export function countHanziInParagraphs(paragraphs: ReadingParagraph[]): number {
   let total = 0;
@@ -243,10 +251,12 @@ export function computeLengthPlan(targetChars: number): {
   maxAcceptable: number;
   paragraphCount: number;
   charsPerParagraph: number;
+  sentencesPerParagraph: number;
 } {
   const clamped = Math.max(100, Math.min(1000, Math.round(targetChars)));
-  const minAcceptable = Math.round(clamped * 0.8);
-  const maxAcceptable = Math.round(clamped * 1.2);
+  // Enforce at least 88% of target Hanzi count (counting Chinese characters ONLY)
+  const minAcceptable = Math.round(clamped * 0.88);
+  const maxAcceptable = Math.round(clamped * 1.18);
 
   let paragraphCount: number;
   if (clamped <= 150) paragraphCount = 2;
@@ -258,12 +268,16 @@ export function computeLengthPlan(targetChars: number): {
   else paragraphCount = 7;
 
   const charsPerParagraph = Math.round(clamped / paragraphCount);
+  // Natural Taiwanese Mandarin sentences average ~22-26 Hanzi characters
+  const sentencesPerParagraph = Math.max(3, Math.ceil(charsPerParagraph / 24));
+
   return {
     targetChars: clamped,
     minAcceptable,
     maxAcceptable,
     paragraphCount,
     charsPerParagraph,
+    sentencesPerParagraph,
   };
 }
 
@@ -423,18 +437,18 @@ export function buildStoryPrompt(
   });
 
   const user = [
-    'Create an engaging Taiwanese Mandarin reading passage that sounds completely natural while respecting the learner\'s active level ceiling and exact Chinese character length target.',
+    'Create an engaging Taiwanese Mandarin reading passage that sounds completely natural while respecting the learner\'s active level ceiling and hitting the FULL Chinese Hanzi character length target.',
     `- Content Type: ${CONTENT_TYPE_LABELS[req.contentType]}`,
     req.topic?.trim() ? `- Topic / Tone: ${req.topic.trim()}` : '- Topic / Tone: Authentic everyday life in Taiwan',
     '',
-    '=== CRITICAL LENGTH REQUIREMENT (HANZI CHARACTERS ONLY) ===',
-    `- Target Chinese Character Count: Write approximately ${plan.targetChars} Traditional Chinese Hanzi characters (acceptable range: ${plan.minAcceptable}–${plan.maxAcceptable} Hanzi).`,
-    '- COUNTING RULE: Count ONLY Chinese characters (漢字) inside paragraphs[].tokens[].text. Do NOT count punctuation (，。！？), spaces, JSON keys, Zhuyin, Pinyin, or English glosses toward the character target. Even though the JSON payload is long, the Chinese text itself MUST reach the target Hanzi count.',
-    `- PARAGRAPH STRUCTURE: Write ${plan.paragraphCount} well-developed paragraphs, with roughly ${plan.charsPerParagraph} Chinese characters per paragraph (minimum ${Math.max(40, Math.round(plan.minAcceptable / plan.paragraphCount))} Hanzi per paragraph). Do NOT wrap up early.`,
+    '=== CRITICAL LENGTH REQUIREMENT (CHINESE HANZI CHARACTERS ONLY) ===',
+    `- Target Chinese Character Count: Write AT LEAST ${plan.minAcceptable} and ideally ~${plan.targetChars} Traditional Chinese Hanzi characters (aim for ${plan.targetChars}–${plan.maxAcceptable} Hanzi).`,
+    '- STRICT HANZI-ONLY COUNTING RULE: Count ONLY Chinese characters (漢字) inside paragraphs[].words. Punctuation marks (，。！？、「」), spaces, digits, JSON keys, glossary entries, Zhuyin, Pinyin, and English glosses DO NOT count toward the character target.',
+    `- CONCRETE PARAGRAPH & SENTENCE BLUEPRINT: Write ${plan.paragraphCount} full, richly developed paragraphs. Each paragraph MUST contain at least ${plan.sentencesPerParagraph} complete sentences (~${plan.charsPerParagraph} Chinese Hanzi characters per paragraph). Include concrete setting details, actions, dialogue/thoughts, and smooth transitions — do NOT summarize or stop early!`,
     '',
     ...tierSections,
     '',
-    'Return ONLY a single valid JSON object matching this exact schema:',
+    'Return ONLY a single valid JSON object using this compact format (whole-word strings in `words`, plus each unique Chinese word defined ONCE in `glossary`):',
     '{',
     '  "title": "Traditional Chinese title",',
     '  "titleZhuyin": "Zhuyin for title",',
@@ -445,11 +459,11 @@ export function buildStoryPrompt(
     '  "paragraphs": [',
     '    {',
     '      "speaker": "optional speaker name for dialogue only",',
-    '      "tokens": [',
-    '        { "text": "捷運", "zhuyin": "ㄐㄧㄝˊ ㄩㄣˋ", "pinyin": "jiéyùn", "meaning": "MRT / metro (Taiwan)", "pos": "Noun" },',
-    '        { "text": "。", "isPunctuation": true }',
-    '      ]',
+    '      "words": ["星期五", "晚上", "，", "朋友", "約", "我", "搭", "捷運", "去", "逛", "夜市", "。"]',
     '    }',
+    '  ],',
+    '  "glossary": [',
+    '    { "w": "捷運", "z": "ㄐㄧㄝˊ ㄩㄣˋ", "p": "jiéyùn", "m": "MRT / metro (Taiwan)", "pos": "Noun" }',
     '  ]',
     '}',
   ].join('\n');
@@ -463,6 +477,7 @@ function buildStoryContinuationPrompt(
   existingParagraphs: ReadingParagraph[],
   currentHanzi: number,
   remainingHanzi: number,
+  targetTotalHanzi: number,
   vocabPlan: ThreeTierVocabPlan,
   grammarPlan: ThreeTierGrammarPlan
 ): { system: string; user: string } {
@@ -470,9 +485,11 @@ function buildStoryContinuationPrompt(
     .map((p) => `${p.speaker ? `${p.speaker}：` : ''}${p.tokens.map((t) => t.text).join('')}`)
     .join('\n');
 
-  const extraParagraphCount = Math.max(1, Math.min(4, Math.ceil(remainingHanzi / 110)));
-  const charsPerExtraPara = Math.round(remainingHanzi / extraParagraphCount);
-  const minExtra = Math.round(remainingHanzi * 0.85);
+  // Aim slightly above exact remaining Hanzi so we reliably clear the threshold in fewer calls
+  const requestHanzi = Math.max(100, Math.round(remainingHanzi * 1.12));
+  const extraParagraphCount = Math.max(1, Math.min(4, Math.ceil(requestHanzi / 135)));
+  const charsPerExtraPara = Math.round(requestHanzi / extraParagraphCount);
+  const sentencesPerExtraPara = Math.max(4, Math.ceil(charsPerExtraPara / 24));
 
   const tierSections = buildThreeTierPromptSections(vocabPlan, grammarPlan, {
     unknownBudget: req.unknownBudget,
@@ -482,33 +499,33 @@ function buildStoryContinuationPrompt(
   });
 
   const user = [
-    `Continue and naturally expand the Taiwanese Mandarin ${CONTENT_TYPE_LABELS[req.contentType]} below so the combined passage reaches the target length.`,
+    `Continue and naturally expand the Taiwanese Mandarin ${CONTENT_TYPE_LABELS[req.contentType]} below so the combined passage reaches the requested ~${targetTotalHanzi} Chinese Hanzi characters.`,
     `- Title: ${existingTitle}`,
     req.topic?.trim() ? `- Topic / Tone: ${req.topic.trim()}` : '- Topic / Tone: Authentic everyday life in Taiwan',
     '',
-    'EXISTING PASSAGE WRITTEN SO FAR (DO NOT REPEAT THESE PARAGRAPHS — OUTPUT ONLY NEW CONTINUATION PARAGRAPHS):',
+    'EXISTING PASSAGE WRITTEN SO FAR (DO NOT REPEAT ANY OF THESE PARAGRAPHS — OUTPUT ONLY NEW CONTINUATION PARAGRAPHS):',
     '"""',
     existingText,
     '"""',
     '',
-    '=== CRITICAL CONTINUATION LENGTH REQUIREMENT ===',
-    `- The passage so far only has ${currentHanzi} Chinese Hanzi characters, which is shorter than the target.`,
-    `- Write ${extraParagraphCount} NEW seamless continuation paragraph(s) adding AT LEAST ${minExtra} and ideally ~${remainingHanzi} NEW Traditional Chinese Hanzi characters (~${charsPerExtraPara} Hanzi per new paragraph).`,
-    '- Count ONLY Chinese Hanzi characters inside paragraphs[].tokens[].text (exclude punctuation, JSON keys, Zhuyin, Pinyin, and English).',
-    '- Maintain the exact same characters, voice, speaker format (if dialogue), and natural ending.',
+    '=== CRITICAL CONTINUATION LENGTH REQUIREMENT (HANZI ONLY) ===',
+    `- The passage so far only contains ${currentHanzi} Chinese Hanzi characters (excluding punctuation & spaces), which is ${remainingHanzi} Hanzi short of the ${targetTotalHanzi}-character target.`,
+    `- Write ${extraParagraphCount} NEW seamless continuation paragraph(s), each with at least ${sentencesPerExtraPara} complete sentences (~${charsPerExtraPara} Chinese Hanzi per paragraph), adding AT LEAST ${remainingHanzi} NEW Chinese Hanzi characters (ideally ~${requestHanzi} new Hanzi).`,
+    '- Count ONLY Chinese Hanzi characters inside paragraphs[].words — punctuation (，。！？), spaces, JSON keys, and glossary entries DO NOT count.',
+    '- Add natural next events, deeper details, or reflections matching the exact characters, tone, and speaker format (if dialogue).',
     '',
     ...tierSections,
     '',
-    'Return ONLY a single valid JSON object with the NEW continuation paragraphs and an updated English summary of the full passage:',
+    'Return ONLY a single valid JSON object with the NEW continuation paragraphs and a glossary for any new unique Chinese words used:',
     '{',
     '  "paragraphs": [',
     '    {',
     '      "speaker": "optional speaker name for dialogue only",',
-    '      "tokens": [',
-    '        { "text": "捷運", "zhuyin": "ㄐㄧㄝˊ ㄩㄣˋ", "pinyin": "jiéyùn", "meaning": "MRT / metro (Taiwan)", "pos": "Noun" },',
-    '        { "text": "。", "isPunctuation": true }',
-    '      ]',
+    '      "words": ["後來", "，", "我們", "在", "巷口", "找到", "一家", "安靜", "的", "咖啡廳", "。"]',
     '    }',
+    '  ],',
+    '  "glossary": [',
+    '    { "w": "巷口", "z": "ㄒㄧㄤˋ ㄎㄡˇ", "p": "xiàngkǒu", "m": "alley entrance", "pos": "Noun" }',
     '  ],',
     '  "englishSummary": "Updated 2-3 sentence English summary covering the entire passage including the continuation",',
     '  "grammarUsed": ["pattern name"],',
@@ -559,7 +576,7 @@ export function buildAdaptationPrompt(req: TextAdaptationRequest): { system: str
     req.sourceText.trim(),
     '"""',
     '',
-    'Return ONLY a single valid JSON object matching this exact schema:',
+    'Return ONLY a single valid JSON object using this compact format (whole-word strings in `words`, plus each unique Chinese word defined ONCE in `glossary`):',
     '{',
     '  "title": "Traditional Chinese title",',
     '  "englishSummary": "Brief English summary of the adapted passage",',
@@ -569,11 +586,11 @@ export function buildAdaptationPrompt(req: TextAdaptationRequest): { system: str
     '  ],',
     '  "paragraphs": [',
     '    {',
-    '      "tokens": [',
-    '        { "text": "詞彙", "zhuyin": "ㄘˊ ㄏㄨㄟˋ", "pinyin": "cíhuì", "meaning": "vocabulary", "pos": "Noun" },',
-    '        { "text": "。", "isPunctuation": true }',
-    '      ]',
+    '      "words": ["詞彙", "很", "重要", "。"]',
     '    }',
+    '  ],',
+    '  "glossary": [',
+    '    { "w": "詞彙", "z": "ㄘˊ ㄏㄨㄟˋ", "p": "cíhuì", "m": "vocabulary", "pos": "Noun" }',
     '  ]',
     '}',
   ].join('\n');
@@ -641,7 +658,6 @@ export function extractJsonObject(raw: string): Record<string, unknown> {
     throw new Error('The AI returned an empty response. Please try again.');
   }
 
-  // Strip fenced markdown blocks (handles ```json ... ``` even with brief prose before/after)
   const fenceMatch = /```(?:json)?\s*([\s\S]*?)```/i.exec(withoutBom);
   const candidate = (fenceMatch ? fenceMatch[1] : withoutBom)
     .replace(/^```(?:json)?\s*/i, '')
@@ -652,7 +668,6 @@ export function extractJsonObject(raw: string): Record<string, unknown> {
   const lastBrace = candidate.lastIndexOf('}');
 
   if (firstBrace < 0) {
-    // Plain-text refusal, safety message, or clarification instead of JSON
     const snippet = candidate.replace(/\s+/g, ' ').slice(0, 160);
     throw new Error(
       `The AI responded with plain text instead of structured JSON: "${snippet}"`
@@ -674,7 +689,6 @@ export function extractJsonObject(raw: string): Record<string, unknown> {
     }
     return parsed as Record<string, unknown>;
   } catch (firstErr) {
-    // Second pass: sanitize common LLM JSON glitches (raw newlines inside strings, trailing commas)
     const sanitized = sanitizeControlCharsInJsonStrings(jsonSlice).replace(/,(\s*[}\]])/g, '$1');
     try {
       const parsed = JSON.parse(sanitized);
@@ -689,37 +703,165 @@ export function extractJsonObject(raw: string): Record<string, unknown> {
   }
 }
 
-function sanitizeParagraphs(raw: unknown): ReadingParagraph[] {
-  if (!Array.isArray(raw)) return [];
-  const result: ReadingParagraph[] = [];
-  for (const para of raw) {
-    if (!para || typeof para !== 'object') continue;
-    const pObj = para as { speaker?: unknown; tokens?: unknown };
-    if (!Array.isArray(pObj.tokens)) continue;
-    const tokens: WordToken[] = [];
-    for (const tk of pObj.tokens) {
-      if (!tk || typeof tk !== 'object') continue;
-      const t = tk as Record<string, unknown>;
-      const text = typeof t.text === 'string' ? t.text : '';
-      if (!text) continue;
-      const isPunct = Boolean(t.isPunctuation) || /^[，。！？、；：「」（）《》—…\s,.!?;:'"()]+$/.test(text);
-      tokens.push({
-        text,
-        zhuyin: isPunct ? undefined : typeof t.zhuyin === 'string' ? t.zhuyin : '',
-        pinyin: isPunct ? undefined : typeof t.pinyin === 'string' ? t.pinyin : '',
-        meaning: isPunct ? undefined : typeof t.meaning === 'string' ? t.meaning : '',
-        pos: isPunct ? undefined : typeof t.pos === 'string' ? t.pos : undefined,
-        isPunctuation: isPunct,
+interface GlossaryMeta {
+  zhuyin: string;
+  pinyin: string;
+  meaning: string;
+  pos?: string;
+}
+
+const PUNCT_ONLY_RE = /^[，。！？、；：「」（）《》『』—…\s,.!?;:'"()\-–]+$/;
+const PUNCT_SPLIT_RE = /([，。！？、；：「」（）《》『』—…,.!?;:()]+)/g;
+
+function buildGlossaryLookup(
+  rawGlossary: unknown,
+  localWords: DeduplicatedWord[] = []
+): Map<string, GlossaryMeta> {
+  const map = new Map<string, GlossaryMeta>();
+
+  // 1. Seed with LLM glossary entries (contextual meanings & definitions for new/i+1 words)
+  if (Array.isArray(rawGlossary)) {
+    for (const item of rawGlossary) {
+      if (!item || typeof item !== 'object') continue;
+      const obj = item as Record<string, unknown>;
+      const w = String(obj.w ?? obj.word ?? obj.text ?? obj.hanzi ?? '').trim();
+      if (!w) continue;
+      map.set(w, {
+        zhuyin: String(obj.z ?? obj.zhuyin ?? '').trim(),
+        pinyin: String(obj.p ?? obj.pinyin ?? '').trim(),
+        meaning: String(obj.m ?? obj.meaning ?? '').trim(),
+        pos: obj.pos ? String(obj.pos).trim() : undefined,
       });
     }
+  }
+
+  // 2. Overlay verified Taiwan MOE Zhuyin/Pinyin/meanings from the user's local 9,000+ word library
+  for (const lw of localWords) {
+    const existing = map.get(lw.hanzi);
+    if (!existing) {
+      map.set(lw.hanzi, {
+        zhuyin: lw.zhuyin,
+        pinyin: lw.pinyin,
+        meaning: lw.meaning,
+        pos: lw.pos,
+      });
+    } else {
+      map.set(lw.hanzi, {
+        zhuyin: lw.zhuyin || existing.zhuyin,
+        pinyin: lw.pinyin || existing.pinyin,
+        meaning: existing.meaning || lw.meaning,
+        pos: existing.pos || lw.pos,
+      });
+    }
+  }
+
+  return map;
+}
+
+/**
+ * Hydrate either compact `paragraphs[].words: string[]` (with `glossary[]` + local Taiwan MOE dictionary)
+ * OR legacy `paragraphs[].tokens: WordToken[]` into clean, whole-word `ReadingParagraph[]`.
+ */
+export function sanitizeParagraphs(
+  rawParagraphs: unknown,
+  rawGlossary?: unknown,
+  localWords: DeduplicatedWord[] = []
+): ReadingParagraph[] {
+  if (!Array.isArray(rawParagraphs)) return [];
+
+  const glossaryMap = buildGlossaryLookup(rawGlossary, localWords);
+  const missingWordsSet = new Set<string>();
+  const rawTokenized: { speaker?: string; tokens: WordToken[] }[] = [];
+
+  for (const para of rawParagraphs) {
+    if (!para || typeof para !== 'object') continue;
+    const pObj = para as { speaker?: unknown; words?: unknown; tokens?: unknown };
+    const tokens: WordToken[] = [];
+
+    if (Array.isArray(pObj.words)) {
+      for (const rawWord of pObj.words) {
+        if (typeof rawWord !== 'string') continue;
+        const trimmed = rawWord.trim();
+        if (!trimmed) continue;
+
+        // Split any accidentally attached punctuation (e.g. "不錯。") into separate tokens
+        const segments = trimmed.split(PUNCT_SPLIT_RE).filter((s) => s.trim().length > 0);
+        for (const seg of segments) {
+          const text = seg.trim();
+          if (!text) continue;
+          const isPunct = PUNCT_ONLY_RE.test(text);
+          if (isPunct) {
+            tokens.push({ text, isPunctuation: true });
+            continue;
+          }
+          const meta = glossaryMap.get(text);
+          if (!meta || !meta.zhuyin || !meta.meaning) {
+            missingWordsSet.add(text);
+          }
+          tokens.push({
+            text,
+            zhuyin: meta?.zhuyin ?? '',
+            pinyin: meta?.pinyin ?? '',
+            meaning: meta?.meaning ?? '',
+            pos: meta?.pos,
+            isPunctuation: false,
+          });
+        }
+      }
+    } else if (Array.isArray(pObj.tokens)) {
+      for (const tk of pObj.tokens) {
+        if (!tk || typeof tk !== 'object') continue;
+        const t = tk as Record<string, unknown>;
+        const text = typeof t.text === 'string' ? t.text : '';
+        if (!text) continue;
+        const isPunct = Boolean(t.isPunctuation) || PUNCT_ONLY_RE.test(text);
+        if (isPunct) {
+          tokens.push({ text, isPunctuation: true });
+          continue;
+        }
+        const localMeta = glossaryMap.get(text);
+        const zhuyin = (typeof t.zhuyin === 'string' && t.zhuyin.trim()) || localMeta?.zhuyin || '';
+        const pinyin = (typeof t.pinyin === 'string' && t.pinyin.trim()) || localMeta?.pinyin || '';
+        const meaning = (typeof t.meaning === 'string' && t.meaning.trim()) || localMeta?.meaning || '';
+        const pos = (typeof t.pos === 'string' && t.pos.trim()) || localMeta?.pos || undefined;
+        if (!zhuyin || !meaning) missingWordsSet.add(text);
+        tokens.push({ text, zhuyin, pinyin, meaning, pos, isPunctuation: false });
+      }
+    }
+
     if (tokens.length > 0) {
-      result.push({
+      rawTokenized.push({
         speaker: typeof pObj.speaker === 'string' && pObj.speaker.trim() ? pObj.speaker.trim() : undefined,
         tokens,
       });
     }
   }
-  return result;
+
+  // Fallback fill for any remaining missing phonetics/meanings from the built-in Taiwanese demo dictionary
+  if (missingWordsSet.size > 0) {
+    const fallbackDrafts = enrichWordsInDemoMode(
+      Array.from(missingWordsSet).map((hanzi) => ({
+        hanzi,
+        zhuyin: '',
+        pinyin: '',
+        meaning: '',
+      }))
+    );
+    const fallbackMap = new Map(fallbackDrafts.map((d) => [d.hanzi, d]));
+    for (const para of rawTokenized) {
+      for (const tk of para.tokens) {
+        if (tk.isPunctuation) continue;
+        const fb = fallbackMap.get(tk.text);
+        if (!fb) continue;
+        if (!tk.zhuyin && fb.zhuyin) tk.zhuyin = fb.zhuyin;
+        if (!tk.pinyin && fb.pinyin) tk.pinyin = fb.pinyin;
+        if (!tk.meaning && fb.meaning) tk.meaning = fb.meaning;
+        if (!tk.pos && fb.pos) tk.pos = fb.pos;
+      }
+    }
+  }
+
+  return rawTokenized;
 }
 
 interface LLMCallOptions {
@@ -776,7 +918,6 @@ async function fetchGeminiOnce(
 
   let response = await makeRequest(Boolean(options.schema));
 
-  // If a custom proxy or legacy Gemini model rejects responseSchema with 400, fall back to responseMimeType only
   if (!response.ok && response.status === 400 && options.schema) {
     const errText = await response.text().catch(() => '');
     if (/schema|responseSchema|unknown name/i.test(errText)) {
@@ -818,7 +959,6 @@ async function fetchGeminiOnce(
   }
 
   const parts = candidate?.content?.parts ?? [];
-  // Filter out Gemini 2.5 thinking parts (`thought: true`) so only the actual JSON output is parsed
   const nonThoughtText = parts
     .filter((p) => !p.thought && typeof p.text === 'string')
     .map((p) => p.text as string)
@@ -910,7 +1050,7 @@ async function callLLMJson(
 
   const maxRetries = options.maxRetries ?? 2;
   const baseMaxOutputTokens = options.maxOutputTokens ?? 16384;
-  const baseTemperature = options.temperature ?? 0.4;
+  const baseTemperature = options.temperature ?? 0.45;
 
   let lastError: Error | null = null;
   let currentMaxTokens = baseMaxOutputTokens;
@@ -928,7 +1068,7 @@ async function callLLMJson(
             ].join('\n'),
           };
 
-    const temperature = Math.max(0.15, baseTemperature - attempt * 0.1);
+    const temperature = Math.max(0.2, baseTemperature - attempt * 0.1);
 
     const rawResult =
       settings.mode === 'gemini'
@@ -942,7 +1082,6 @@ async function callLLMJson(
             temperature,
           });
 
-    // Content-policy refusals should surface immediately without retrying
     if (rawResult.refusalReason) {
       throw new Error(rawResult.refusalReason);
     }
@@ -964,7 +1103,6 @@ async function callLLMJson(
       return parsed;
     } catch (err) {
       if (rawResult.truncated) {
-        // Bump output token limit on retry if response was cut off mid-JSON
         currentMaxTokens = Math.min(32768, Math.round(currentMaxTokens * 1.5));
         lastError = new Error('The AI response was truncated mid-JSON (hit output token limit).');
       } else {
@@ -1153,6 +1291,8 @@ export async function generateStoryWithService(
     });
   }
 
+  const localDictWords = req.allWords && req.allWords.length > 0 ? req.allWords : req.knownWords;
+
   const vocabPlan = buildThreeTierVocabPlan({
     activeWords: req.knownWords,
     allWords: req.allWords,
@@ -1170,8 +1310,10 @@ export async function generateStoryWithService(
 
   const targetChars = resolveStoryTargetChars(req.length);
   const lengthPlan = computeLengthPlan(targetChars);
-  // Generous token ceiling: each Hanzi word token requires ~18-24 JSON tokens plus model thinking overhead
-  const outputTokenBudget = Math.min(32768, Math.max(16384, targetChars * 28 + 4096));
+  // Compact schema uses ~6–8x fewer tokens, leaving massive headroom even for 1,000+ Hanzi + Gemini thinking
+  const outputTokenBudget = Math.min(24576, Math.max(12288, targetChars * 14 + 4096));
+
+  req.onProgress?.(`Generating ~${targetChars} Chinese chars…`);
 
   const prompt = buildStoryPrompt(req, { vocabPlan, grammarPlan });
   const parsed = await callLLMJson(settings, prompt, {
@@ -1179,15 +1321,15 @@ export async function generateStoryWithService(
     maxOutputTokens: outputTokenBudget,
     maxRetries: 2,
     validate: (p) => {
-      const paras = sanitizeParagraphs(p.paragraphs);
+      const paras = sanitizeParagraphs(p.paragraphs, p.glossary, localDictWords);
       if (paras.length === 0) {
-        return 'Could not parse whole-word tokenized paragraphs from the AI response.';
+        return 'Could not parse whole-word segmented paragraphs from the AI response.';
       }
       return null;
     },
   });
 
-  let paragraphs = sanitizeParagraphs(parsed.paragraphs);
+  let paragraphs = sanitizeParagraphs(parsed.paragraphs, parsed.glossary, localDictWords);
   if (paragraphs.length === 0) {
     throw new Error('Could not parse whole-word tokenized paragraphs from the AI response. Please try again.');
   }
@@ -1205,17 +1347,21 @@ export async function generateStoryWithService(
     Array.isArray(parsed.priorityWordsIncluded) ? parsed.priorityWordsIncluded.map(String) : []
   );
 
-  // Post-generation length validation: if actual Hanzi count is < 80% of target,
-  // run up to 2 seamless continuation passes so the final passage reliably hits the requested length.
+  // Strict post-generation Hanzi-only length enforcement:
+  // Counts ONLY Chinese characters (no spaces, no punctuation, no JSON/glossary).
+  // Runs up to 4 fast compact continuation passes until actual Hanzi >= 88% of target.
   let currentHanzi = countHanziInParagraphs(paragraphs);
-  for (let pass = 0; pass < 2 && currentHanzi < lengthPlan.minAcceptable; pass += 1) {
-    const remaining = Math.max(60, lengthPlan.targetChars - currentHanzi);
+  for (let pass = 0; pass < 4 && currentHanzi < lengthPlan.minAcceptable; pass += 1) {
+    const remaining = Math.max(80, lengthPlan.targetChars - currentHanzi);
+    req.onProgress?.(`Expanding passage (${currentHanzi} / ~${targetChars} Hanzi)…`);
+
     const contPrompt = buildStoryContinuationPrompt(
       req,
       title,
       paragraphs,
       currentHanzi,
       remaining,
+      lengthPlan.targetChars,
       vocabPlan,
       grammarPlan
     );
@@ -1223,15 +1369,19 @@ export async function generateStoryWithService(
     try {
       const contParsed = await callLLMJson(settings, contPrompt, {
         schema: CONTINUATION_RESPONSE_SCHEMA,
-        maxOutputTokens: Math.min(24576, Math.max(12288, remaining * 28 + 4096)),
-        maxRetries: 1,
+        maxOutputTokens: Math.min(20480, Math.max(10240, remaining * 14 + 4096)),
+        maxRetries: 2,
         validate: (p) => {
-          const extra = sanitizeParagraphs(p.paragraphs);
+          const extra = sanitizeParagraphs(p.paragraphs, p.glossary, localDictWords);
           return extra.length > 0 ? null : 'Continuation returned empty paragraphs.';
         },
       });
 
-      const extraParagraphs = sanitizeParagraphs(contParsed.paragraphs);
+      const extraParagraphs = sanitizeParagraphs(
+        contParsed.paragraphs,
+        contParsed.glossary,
+        localDictWords
+      );
       const addedHanzi = countHanziInParagraphs(extraParagraphs);
       if (addedHanzi < 15) break;
 
@@ -1251,7 +1401,7 @@ export async function generateStoryWithService(
         contParsed.priorityWordsIncluded.forEach((w) => priorityIncludedSet.add(String(w)));
       }
     } catch {
-      // Preserve the valid initial passage if an optional length-expansion call fails
+      // Preserve the valid passage accumulated so far if an expansion call fails
       break;
     }
   }
@@ -1296,25 +1446,26 @@ export async function adaptTextWithService(
     };
   }
 
+  const localDictWords = req.allWords && req.allWords.length > 0 ? req.allWords : req.knownWords;
   const prompt = buildAdaptationPrompt(req);
   const estimatedOutputTokens = Math.min(
-    32768,
-    Math.max(16384, req.sourceText.trim().length * 16 + 4096)
+    24576,
+    Math.max(12288, req.sourceText.trim().length * 10 + 4096)
   );
   const parsed = await callLLMJson(settings, prompt, {
     schema: ADAPTATION_RESPONSE_SCHEMA,
     maxOutputTokens: estimatedOutputTokens,
     maxRetries: 2,
     validate: (p) => {
-      const paras = sanitizeParagraphs(p.paragraphs);
+      const paras = sanitizeParagraphs(p.paragraphs, p.glossary, localDictWords);
       if (paras.length === 0) {
-        return 'Could not parse whole-word tokenized paragraphs from the AI adaptation.';
+        return 'Could not parse whole-word segmented paragraphs from the AI adaptation.';
       }
       return null;
     },
   });
 
-  const paragraphs = sanitizeParagraphs(parsed.paragraphs);
+  const paragraphs = sanitizeParagraphs(parsed.paragraphs, parsed.glossary, localDictWords);
   if (paragraphs.length === 0) {
     throw new Error('Could not parse whole-word tokenized paragraphs from the AI adaptation. Please try again.');
   }
