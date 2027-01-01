@@ -1,4 +1,4 @@
-const CACHE_NAME = 'lexiread-zh-tw-v7';
+const CACHE_NAME = 'lexiread-zh-tw-v9';
 const APP_SHELL_URLS = [
   '/',
   '/index.html',

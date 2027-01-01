@@ -7,7 +7,46 @@ export type ContentType = 'story' | 'dialogue' | 'essay' | 'journal';
 /** Approximate target Traditional Chinese character count (or legacy 'short' | 'medium') */
 export type StoryLength = number | 'short' | 'medium';
 
-export type AppView = 'reader' | 'translator' | 'flashcards' | 'vocabulary' | 'grammar';
+export type AppView =
+  | 'reader'
+  | 'translator'
+  | 'typing'
+  | 'flashcards'
+  | 'vocabulary'
+  | 'grammar';
+
+export type TypingDurationSeconds = 60 | 120 | 180 | 300;
+
+export interface TypingSentence {
+  id: string;
+  tokens: WordToken[];
+  english?: string;
+  sourceMode: 'demo' | 'ai';
+}
+
+export interface TypingStruggleItem {
+  /** Word or character added when skipped during typing */
+  word: string;
+  zhuyin: string;
+  meaning?: string;
+  /** Consecutive clean correct completions; removed automatically at 5 */
+  streak: number;
+  skippedCount: number;
+  updatedAt: number;
+}
+
+export interface TypingLeaderboardEntry {
+  id: string;
+  durationSeconds: TypingDurationSeconds;
+  wpm: number;
+  accuracy: number;
+  charsTyped: number;
+  wordsTyped: number;
+  sentencesCompleted: number;
+  skippedCount: number;
+  guideMode: 'guide' | 'blind';
+  createdAt: number;
+}
 
 export interface VocabSource {
   id: string;
@@ -177,6 +216,8 @@ export interface AppStateData {
   grammar: GrammarTarget[];
   stories: StoryItem[];
   adaptations: AdaptedTextItem[];
+  typingStruggleList: TypingStruggleItem[];
+  typingLeaderboard: TypingLeaderboardEntry[];
   settings: AISettings;
 }
 

@@ -3,6 +3,7 @@ import {
   BookMarked,
   BookOpen,
   CheckCircle2,
+  Keyboard,
   Languages,
   Layers,
   Settings,
@@ -14,6 +15,7 @@ import { GrammarView } from './components/GrammarView';
 import { ReaderView } from './components/ReaderView';
 import { SettingsModal } from './components/SettingsModal';
 import { TranslatorView } from './components/TranslatorView';
+import { TypingGameView } from './components/TypingGameView';
 import { VocabManagerView } from './components/VocabManagerView';
 import { createSeedState, LEARNED_LIST_ID, LEARNED_SOURCE_ID } from './data/seedData';
 import {
@@ -42,6 +44,8 @@ import type {
   AppView,
   GrammarTarget,
   StoryItem,
+  TypingLeaderboardEntry,
+  TypingStruggleItem,
   VocabEntry,
   WordStatus,
 } from './types';
@@ -50,6 +54,7 @@ import { buildVocabIndex } from './utils/vocabPool';
 const NAV_ITEMS: { id: AppView; label: string; shortLabel: string }[] = [
   { id: 'reader', label: 'Reader', shortLabel: 'Reader' },
   { id: 'translator', label: 'Translator', shortLabel: 'Translate' },
+  { id: 'typing', label: 'Type', shortLabel: 'Type' },
   { id: 'flashcards', label: 'Flashcards', shortLabel: 'Review' },
   { id: 'vocabulary', label: 'Vocabulary', shortLabel: 'Vocab' },
   { id: 'grammar', label: 'Grammar', shortLabel: 'Grammar' },
@@ -609,9 +614,34 @@ export default function App() {
       });
   }, [notify]);
 
+  const handleUpdateTypingStruggleList = useCallback(
+    (updater: (prev: TypingStruggleItem[]) => TypingStruggleItem[]) => {
+      setState((prev) => ({
+        ...prev,
+        typingStruggleList: updater(prev.typingStruggleList),
+      }));
+    },
+    []
+  );
+
+  const handleAddTypingLeaderboardEntry = useCallback((entry: TypingLeaderboardEntry) => {
+    setState((prev) => ({
+      ...prev,
+      typingLeaderboard: [entry, ...prev.typingLeaderboard].slice(0, 100),
+    }));
+  }, []);
+
+  const handleClearTypingLeaderboard = useCallback(() => {
+    setState((prev) => ({
+      ...prev,
+      typingLeaderboard: [],
+    }));
+  }, []);
+
   const renderNavIcon = (id: AppView, size = 16) => {
     if (id === 'reader') return <BookOpen size={size} />;
     if (id === 'translator') return <Languages size={size} />;
+    if (id === 'typing') return <Keyboard size={size} />;
     if (id === 'flashcards') return <WalletCards size={size} />;
     if (id === 'vocabulary') return <Layers size={size} />;
     return <BookMarked size={size} />;
@@ -639,7 +669,7 @@ export default function App() {
             </span>
           </a>
 
-          {/* Desktop 5-View Navigation */}
+          {/* Desktop 6-View Navigation */}
           <nav className="desktop-nav" aria-label="Main navigation">
             {NAV_ITEMS.map((item) => (
               <button
@@ -651,6 +681,14 @@ export default function App() {
               >
                 {renderNavIcon(item.id)}
                 <span>{item.label}</span>
+                {item.id === 'typing' && state.typingStruggleList.length > 0 && (
+                  <span
+                    className="nav-badge"
+                    aria-label={`${state.typingStruggleList.length} words on typing struggle list`}
+                  >
+                    {state.typingStruggleList.length}
+                  </span>
+                )}
                 {item.id === 'flashcards' && vocabIndex.reviewQueue.length > 0 && (
                   <span className="nav-badge" aria-label={`${vocabIndex.reviewQueue.length} words in review queue`}>
                     {vocabIndex.reviewQueue.length}
@@ -730,6 +768,23 @@ export default function App() {
             onUpdateSettings={handleUpdateSettings}
             onAddAdaptation={handleAddAdaptation}
             onSetWordStatus={handleSetWordStatusFromReader}
+            onNotify={notify}
+          />
+        )}
+
+        {activeView === 'typing' && (
+          <TypingGameView
+            sources={state.sources}
+            lists={state.lists}
+            grammar={state.grammar}
+            vocabIndex={vocabIndex}
+            settings={state.settings}
+            struggleList={state.typingStruggleList}
+            leaderboard={state.typingLeaderboard}
+            onUpdateSettings={handleUpdateSettings}
+            onUpdateStruggleList={handleUpdateTypingStruggleList}
+            onAddLeaderboardEntry={handleAddTypingLeaderboardEntry}
+            onClearLeaderboard={handleClearTypingLeaderboard}
             onNotify={notify}
           />
         )}

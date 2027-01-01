@@ -281,7 +281,7 @@ export function computeLengthPlan(targetChars: number): {
   };
 }
 
-function buildThreeTierPromptSections(
+export function buildThreeTierPromptSections(
   vocabPlan: ThreeTierVocabPlan,
   grammarPlan: ThreeTierGrammarPlan,
   options: {
@@ -1039,7 +1039,7 @@ async function fetchOpenAICompatibleOnce(
   };
 }
 
-async function callLLMJson(
+export async function callLLMJson(
   settings: AISettings,
   prompt: { system: string; user: string },
   options: LLMCallOptions = {}

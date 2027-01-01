@@ -158,6 +158,8 @@ function hydrateState(raw: Partial<AppStateData> | null | undefined): AppStateDa
     grammar: migratedGrammar,
     stories: Array.isArray(raw.stories) ? raw.stories : [],
     adaptations: Array.isArray(raw.adaptations) ? raw.adaptations : [],
+    typingStruggleList: Array.isArray(raw.typingStruggleList) ? raw.typingStruggleList : [],
+    typingLeaderboard: Array.isArray(raw.typingLeaderboard) ? raw.typingLeaderboard : [],
     settings: {
       ...DEFAULT_SETTINGS,
       ...(raw.settings || {}),

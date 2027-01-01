@@ -181,13 +181,13 @@ textarea:focus-visible {
   position: relative;
   display: inline-flex;
   align-items: center;
-  gap: 7px;
-  padding: 7px 14px;
+  gap: 6px;
+  padding: 7px 12px;
   border-radius: var(--radius-pill);
   border: none;
   background: transparent;
   color: var(--ink-secondary);
-  font-size: 14px;
+  font-size: 13.5px;
   font-weight: 500;
   transition: background 0.16s ease, color 0.16s ease, box-shadow 0.16s ease;
   white-space: nowrap;
@@ -1333,12 +1333,12 @@ input[type='range'] {
     right: 0;
     z-index: 45;
     display: grid;
-    grid-template-columns: repeat(5, 1fr);
+    grid-template-columns: repeat(6, 1fr);
     background: rgba(255, 255, 255, 0.96);
     backdrop-filter: blur(12px);
     -webkit-backdrop-filter: blur(12px);
     border-top: 1px solid var(--border-subtle);
-    padding: 6px 4px calc(6px + env(safe-area-inset-bottom));
+    padding: 6px 2px calc(6px + env(safe-area-inset-bottom));
     box-shadow: 0 -4px 18px rgba(26, 33, 30, 0.06);
   }
 
@@ -1353,7 +1353,7 @@ input[type='range'] {
     border: none;
     background: transparent;
     color: var(--ink-muted);
-    font-size: 11px;
+    font-size: 10px;
     font-weight: 500;
     border-radius: 10px;
   }
@@ -1382,4 +1382,348 @@ input[type='range'] {
   .toast-banner {
     bottom: calc(var(--mobile-nav-height) + 14px);
   }
+}
+
+/* ==================== LEARN TO TYPE (ZHUYIN) GAME ==================== */
+
+.typing-hud {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+
+.typing-timer {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 14px;
+  border-radius: var(--radius-pill);
+  background: var(--accent-jade-soft);
+  color: var(--accent-jade);
+  font-size: 20px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.typing-timer.urgent {
+  background: var(--status-hard-bg);
+  color: var(--status-hard);
+}
+
+.typing-stat-pill {
+  display: flex;
+  flex-direction: column;
+  line-height: 1.15;
+}
+
+.typing-stat-label {
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--ink-muted);
+  font-weight: 600;
+}
+
+.typing-stage {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 14px;
+  padding: 18px 20px;
+}
+
+.typing-sentence-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  justify-content: center;
+  gap: 6px 4px;
+  padding: 6px 8px;
+  font-family: var(--font-sans-tc);
+}
+
+.typing-char-cell {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: flex-end;
+  min-width: 42px;
+  padding: 5px 5px 4px;
+  border-radius: 10px;
+  border-bottom: 3px solid transparent;
+  transition: background 0.14s ease, border-color 0.14s ease, transform 0.14s ease;
+}
+
+.typing-char-cell.current {
+  background: var(--accent-jade-soft);
+  border-bottom-color: var(--accent-jade);
+  transform: translateY(-2px);
+}
+
+.typing-char-cell.completed .typing-char-hanzi {
+  color: var(--accent-jade);
+}
+
+.typing-char-cell.completed .typing-char-guide {
+  color: var(--accent-jade);
+  opacity: 0.65;
+}
+
+.typing-char-cell.skipped {
+  background: var(--status-review-bg);
+}
+
+.typing-char-cell.skipped .typing-char-hanzi {
+  color: var(--status-review);
+}
+
+.typing-char-guide {
+  font-size: 12px;
+  line-height: 1.2;
+  color: var(--ink-muted);
+  letter-spacing: 0.03em;
+  margin-bottom: 2px;
+  min-height: 15px;
+}
+
+.typing-char-hanzi {
+  font-size: 30px;
+  font-weight: 600;
+  line-height: 1.15;
+  color: var(--ink-primary);
+}
+
+.typing-char-punct {
+  display: inline-flex;
+  align-items: flex-end;
+  font-size: 26px;
+  line-height: 1.15;
+  padding: 5px 2px 7px;
+  color: var(--ink-muted);
+}
+
+.typing-input-panel {
+  width: 100%;
+  max-width: 440px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+}
+
+.typing-zhuyin-box {
+  width: 100%;
+  min-height: 50px;
+  padding: 8px 16px;
+  border-radius: 14px;
+  background: #ffffff;
+  border: 2px solid var(--border-strong);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  font-family: var(--font-sans-tc);
+  font-size: 26px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  transition: border-color 0.14s ease, box-shadow 0.14s ease;
+}
+
+.typing-zhuyin-box:not(.has-error) {
+  border-color: var(--accent-jade);
+  box-shadow: 0 0 0 3px rgba(27, 101, 87, 0.1);
+}
+
+.typing-zhuyin-box.has-error {
+  border-color: #c93b2b;
+  box-shadow: 0 0 0 3px rgba(201, 59, 43, 0.14);
+}
+
+.zhuyin-sym-correct {
+  color: #111111;
+}
+
+.zhuyin-sym-wrong {
+  color: #c93b2b;
+}
+
+.typing-kbd {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1px 6px;
+  border-radius: 6px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--ink-primary);
+  box-shadow: 0 1px 0 var(--border-strong);
+}
+
+/* Dachen Physical Keyboard Reference */
+.dachen-kb {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  overflow-x: auto;
+  padding-bottom: 2px;
+}
+
+.dachen-kb-row {
+  display: flex;
+  gap: 4px;
+  min-width: 560px;
+}
+
+.dachen-key {
+  flex: 1;
+  min-width: 44px;
+  height: 38px;
+  padding: 3px 5px;
+  border-radius: 7px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: space-between;
+  transition: background 0.12s ease, border-color 0.12s ease, transform 0.12s ease;
+}
+
+.dachen-key.tone-key {
+  background: rgba(27, 101, 87, 0.05);
+}
+
+.dachen-key.highlight {
+  background: var(--accent-jade);
+  border-color: var(--accent-jade);
+  color: #ffffff;
+  transform: translateY(-2px);
+  box-shadow: 0 4px 10px rgba(27, 101, 87, 0.25);
+}
+
+.dachen-key-us {
+  font-size: 9.5px;
+  font-weight: 600;
+  opacity: 0.65;
+  align-self: flex-start;
+  line-height: 1;
+}
+
+.dachen-key.highlight .dachen-key-us {
+  opacity: 0.9;
+}
+
+.dachen-key-zy {
+  font-family: var(--font-sans-tc);
+  font-size: 14px;
+  font-weight: 700;
+  line-height: 1.05;
+}
+
+.dachen-key.space-key {
+  flex: 0 0 220px;
+  flex-direction: row;
+  justify-content: center;
+  gap: 10px;
+  height: 32px;
+}
+
+.dachen-key.space-key .dachen-key-us {
+  align-self: center;
+  font-size: 11px;
+}
+
+.dachen-key.space-key .dachen-key-zy {
+  font-size: 12.5px;
+}
+
+/* Struggle List Cards */
+.struggle-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(190px, 1fr));
+  gap: 10px;
+}
+
+.struggle-card {
+  padding: 12px 13px;
+  border-radius: 12px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+}
+
+.struggle-streak-bar {
+  display: grid;
+  grid-template-columns: repeat(5, 1fr);
+  gap: 4px;
+}
+
+.struggle-streak-pip {
+  height: 6px;
+  border-radius: 99px;
+  background: var(--border-subtle);
+  transition: background 0.16s ease;
+}
+
+.struggle-streak-pip.filled {
+  background: var(--accent-jade);
+}
+
+/* Summary & Leaderboard */
+.typing-summary-grid {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 10px;
+}
+
+@media (max-width: 720px) {
+  .typing-summary-grid {
+    grid-template-columns: repeat(2, 1fr);
+  }
+}
+
+.typing-summary-card {
+  padding: 14px 16px;
+  border-radius: 12px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.typing-summary-card.accent {
+  background: var(--accent-jade-soft);
+  border-color: rgba(27, 101, 87, 0.25);
+}
+
+.typing-lb-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13.5px;
+}
+
+.typing-lb-table th {
+  text-align: left;
+  font-size: 11.5px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--ink-muted);
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.typing-lb-table td {
+  padding: 9px 10px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.typing-lb-table tbody tr:last-child td {
+  border-bottom: none;
 }

@@ -300,6 +300,8 @@ export function createSeedState(): AppStateData {
     grammar: SEED_GRAMMAR.map((g) => ({ ...g, matchHints: [...g.matchHints] })),
     stories: [SEED_WELCOME_STORY],
     adaptations: [],
+    typingStruggleList: [],
+    typingLeaderboard: [],
     settings: { ...DEFAULT_SETTINGS },
   };
 }
